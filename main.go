@@ -6,6 +6,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -103,9 +104,22 @@ func main() {
 func findSupportedURLs(text string) []string {
 	urls := supportedURL.FindAllString(text, -1)
 	for i, u := range urls {
-		urls[i] = strings.TrimRight(u, ").,>")
+		urls[i] = cleanURL(strings.TrimRight(u, ").,>"))
 	}
 	return urls
+}
+
+// cleanURL strips the query string and fragment — for Instagram and X post
+// links these only carry tracking parameters (igsh, utm_*, s, t), never
+// anything needed to identify the post.
+func cleanURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return raw
+	}
+	u.RawQuery = ""
+	u.Fragment = ""
+	return u.String()
 }
 
 func parseAllowedUsers(s string) map[int64]bool {
