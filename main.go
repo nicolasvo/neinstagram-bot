@@ -3,7 +3,9 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,9 +13,13 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
+	"unicode/utf8"
 
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 )
+
+var httpClient = &http.Client{Timeout: 60 * time.Second}
 
 var supportedURL = regexp.MustCompile(`https?://(?:www\.|mobile\.)?(?:instagram\.com|x\.com|twitter\.com)/\S+`)
 
@@ -29,6 +35,25 @@ var (
 const captionLimit = 1024
 
 func main() {
+	// Debug mode: `instagram-bot <url>` runs the download step only and
+	// reports what would be sent, without touching Telegram.
+	if len(os.Args) > 1 {
+		dir, err := os.MkdirTemp("", "igbot-test-*")
+		if err != nil {
+			log.Fatal(err)
+		}
+		defer os.RemoveAll(dir)
+		files, caption, err := download(dir, os.Args[1])
+		if err != nil {
+			log.Fatalf("download failed: %v", err)
+		}
+		for _, f := range files {
+			fmt.Println(f)
+		}
+		fmt.Printf("caption: %.120s\n", caption)
+		return
+	}
+
 	token := os.Getenv("TELEGRAM_BOT_TOKEN")
 	if token == "" {
 		log.Fatal("TELEGRAM_BOT_TOKEN is not set")
@@ -136,12 +161,13 @@ func download(dir, url string) (files []string, caption string, err error) {
 	}
 
 	args := append(cookieArgs(),
-		"-o", filepath.Join(dir, "%(id)s_%(playlist_index|0)s.%(ext)s"),
+		"-o", filepath.Join(dir, "%(playlist_index|0)s-%(id)s.%(ext)s"),
 		"--write-info-json", "--ignore-no-formats-error", url)
 	out, runErr := exec.Command("yt-dlp", args...).CombinedOutput()
 	if runErr != nil {
 		errs = append(errs, "yt-dlp: "+lastLine(out))
 	}
+	fetchMissingPhotos(dir)
 	files = collectMedia(dir)
 	caption = readCaption(dir)
 	if len(files) > 0 || caption != "" {
@@ -185,8 +211,84 @@ func collectMedia(dir string) []string {
 			files = append(files, filepath.Join(dir, e.Name()))
 		}
 	}
-	sort.Strings(files) // keeps carousel order: files are numbered by the downloader
+	// Keep carousel order: yt-dlp files are named "<playlist_index>-<id>.<ext>",
+	// so compare the numeric prefix when both sides have one.
+	sort.Slice(files, func(i, j int) bool {
+		a, b := filepath.Base(files[i]), filepath.Base(files[j])
+		ai, aok := leadingInt(a)
+		bi, bok := leadingInt(b)
+		if aok && bok && ai != bi {
+			return ai < bi
+		}
+		return a < b
+	})
 	return files
+}
+
+func leadingInt(s string) (int, bool) {
+	i := 0
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i++
+	}
+	if i == 0 {
+		return 0, false
+	}
+	n, err := strconv.Atoi(s[:i])
+	return n, err == nil
+}
+
+// fetchMissingPhotos fills the gap yt-dlp leaves on Instagram photo posts:
+// it indexes every carousel item and writes metadata, but only downloads
+// video formats. For each entry that produced no media file, grab the
+// highest-resolution thumbnail — which for photo items is the photo itself.
+func fetchMissingPhotos(dir string) {
+	metas, _ := filepath.Glob(filepath.Join(dir, "*.info.json"))
+	have := map[string]bool{}
+	for _, f := range collectMedia(dir) {
+		name := filepath.Base(f)
+		have[strings.TrimSuffix(name, filepath.Ext(name))] = true
+	}
+	for _, m := range metas {
+		base := strings.TrimSuffix(filepath.Base(m), ".info.json")
+		if have[base] {
+			continue
+		}
+		data, err := os.ReadFile(m)
+		if err != nil {
+			continue
+		}
+		var meta struct {
+			Type       string `json:"_type"`
+			Thumbnails []struct {
+				URL string `json:"url"`
+			} `json:"thumbnails"`
+		}
+		if json.Unmarshal(data, &meta) != nil || meta.Type == "playlist" || len(meta.Thumbnails) == 0 {
+			continue
+		}
+		url := meta.Thumbnails[len(meta.Thumbnails)-1].URL // last = highest resolution
+		if err := downloadFile(url, filepath.Join(dir, base+".jpg")); err != nil {
+			log.Printf("photo download failed for %s: %v", base, err)
+		}
+	}
+}
+
+func downloadFile(url, dest string) error {
+	resp, err := httpClient.Get(url)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	f, err := os.Create(dest)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = io.Copy(f, resp.Body)
+	return err
 }
 
 // readCaption pulls the post text out of the metadata sidecars: "description"
@@ -216,10 +318,14 @@ func readCaption(dir string) string {
 }
 
 func sendMedia(bot *tgbotapi.BotAPI, chatID int64, files []string, caption string) error {
+	// Attach as much of the caption as fits on the gallery itself (Telegram
+	// caps media captions at 1024 chars); any overflow is sent as a
+	// follow-up text message.
 	mediaCaption := caption
 	if len(mediaCaption) > captionLimit {
-		mediaCaption = "" // too long to attach; sent as a separate message below
+		mediaCaption = splitText(caption, captionLimit)[0]
 	}
+	rest := strings.TrimSpace(strings.TrimPrefix(caption, mediaCaption))
 
 	if len(files) == 1 {
 		if err := sendSingle(bot, chatID, files[0], mediaCaption); err != nil {
@@ -256,8 +362,8 @@ func sendMedia(bot *tgbotapi.BotAPI, chatID int64, files []string, caption strin
 		}
 	}
 
-	if caption != "" && mediaCaption == "" {
-		for _, part := range splitText(caption, 4096) {
+	if rest != "" {
+		for _, part := range splitText(rest, 4096) {
 			reply(bot, chatID, part)
 		}
 	}
@@ -293,6 +399,9 @@ func splitText(s string, limit int) []string {
 		cut := strings.LastIndex(s[:limit], "\n")
 		if cut <= 0 {
 			cut = limit
+			for cut > 0 && !utf8.RuneStart(s[cut]) {
+				cut--
+			}
 		}
 		parts = append(parts, s[:cut])
 		s = s[cut:]
