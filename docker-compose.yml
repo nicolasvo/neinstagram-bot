@@ -1,0 +1,9 @@
+services:
+  instagram-bot:
+    build: .
+    env_file: .env
+    restart: unless-stopped
+    # To use Instagram cookies, uncomment the volume below and set
+    # INSTAGRAM_COOKIES_FILE=/cookies.txt in .env
+    # volumes:
+    #   - ./cookies.txt:/cookies.txt:ro
