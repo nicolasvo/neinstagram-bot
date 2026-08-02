@@ -44,12 +44,15 @@ func main() {
 			log.Fatal(err)
 		}
 		defer os.RemoveAll(dir)
-		files, caption, err := download(dir, os.Args[1])
+		files, caption, missing, err := download(dir, os.Args[1])
 		if err != nil {
 			log.Fatalf("download failed: %v", err)
 		}
 		for _, f := range files {
 			fmt.Println(f)
+		}
+		if missing > 0 {
+			fmt.Printf("missing: %d\n", missing)
 		}
 		fmt.Printf("caption: %.120s\n", caption)
 		return
@@ -141,12 +144,15 @@ func handleURL(bot *tgbotapi.BotAPI, chatID int64, url string) error {
 	}
 	defer os.RemoveAll(dir)
 
-	files, caption, err := download(dir, url)
+	files, caption, missing, err := download(dir, url)
 	if err != nil {
 		return err
 	}
 	if len(files) == 0 && caption == "" {
 		return fmt.Errorf("no media found (post may be private or login-walled — see cookies setup in README)")
+	}
+	if missing > 0 {
+		reply(bot, chatID, fmt.Sprintf("⚠️ %d media item(s) couldn't be downloaded", missing))
 	}
 	if len(files) == 0 {
 		// Text-only post (or media behind a login wall): send what we have.
@@ -160,7 +166,7 @@ func handleURL(bot *tgbotapi.BotAPI, chatID int64, url string) error {
 
 // download fetches the post's media into dir, preferring gallery-dl (handles
 // photos, carousels and videos) and falling back to yt-dlp for videos.
-func download(dir, url string) (files []string, caption string, err error) {
+func download(dir, url string) (files []string, caption string, missing int, err error) {
 	var errs []string
 
 	if _, lookErr := exec.LookPath("gallery-dl"); lookErr == nil {
@@ -170,24 +176,33 @@ func download(dir, url string) (files []string, caption string, err error) {
 			errs = append(errs, "gallery-dl: "+lastLine(out))
 		}
 		if files = collectMedia(dir); len(files) > 0 {
-			return files, readCaption(dir), nil
+			return files, readCaption(dir), 0, nil
 		}
 	}
 
 	args := append(cookieArgs(),
 		"-o", filepath.Join(dir, "%(playlist_index|0)s-%(id)s.%(ext)s"),
 		"--write-info-json", "--ignore-no-formats-error", url)
-	out, runErr := exec.Command("yt-dlp", args...).CombinedOutput()
-	if runErr != nil {
-		errs = append(errs, "yt-dlp: "+lastLine(out))
+	// Instagram rate-limits anonymous requests and then serves empty media
+	// responses for a short while; one delayed retry rides that out.
+	for attempt := 0; attempt < 2; attempt++ {
+		if attempt > 0 {
+			time.Sleep(20 * time.Second)
+		}
+		out, runErr := exec.Command("yt-dlp", args...).CombinedOutput()
+		if runErr != nil {
+			errs = append(errs, "yt-dlp: "+lastLine(out))
+		}
+		missing = fetchMissingPhotos(dir)
+		if files = collectMedia(dir); len(files) > 0 {
+			break
+		}
 	}
-	fetchMissingPhotos(dir)
-	files = collectMedia(dir)
 	caption = readCaption(dir)
 	if len(files) > 0 || caption != "" {
-		return files, caption, nil
+		return files, caption, missing, nil
 	}
-	return nil, "", fmt.Errorf("%s", strings.Join(errs, "\n"))
+	return nil, "", 0, fmt.Errorf("%s", strings.Join(errs, "\n"))
 }
 
 // cookieArgs builds authentication flags shared by both downloaders from
@@ -255,7 +270,8 @@ func leadingInt(s string) (int, bool) {
 // it indexes every carousel item and writes metadata, but only downloads
 // video formats. For each entry that produced no media file, grab the
 // highest-resolution thumbnail — which for photo items is the photo itself.
-func fetchMissingPhotos(dir string) {
+// Returns how many items could not be fetched.
+func fetchMissingPhotos(dir string) (failed int) {
 	metas, _ := filepath.Glob(filepath.Join(dir, "*.info.json"))
 	have := map[string]bool{}
 	for _, f := range collectMedia(dir) {
@@ -281,10 +297,16 @@ func fetchMissingPhotos(dir string) {
 			continue
 		}
 		url := meta.Thumbnails[len(meta.Thumbnails)-1].URL // last = highest resolution
-		if err := downloadFile(url, filepath.Join(dir, base+".jpg")); err != nil {
+		err = downloadFile(url, filepath.Join(dir, base+".jpg"))
+		if err != nil { // CDN fetches fail transiently; one retry is usually enough
+			err = downloadFile(url, filepath.Join(dir, base+".jpg"))
+		}
+		if err != nil {
 			log.Printf("photo download failed for %s: %v", base, err)
+			failed++
 		}
 	}
+	return failed
 }
 
 func downloadFile(url, dest string) error {
