@@ -162,8 +162,31 @@ func parseAllowedUsers(s string) map[int64]bool {
 	return allowed
 }
 
+// keepChatAction keeps a chat-action status visible in the chat
+// (Telegram expires chat actions after ~5s) until the returned stop func is
+// called — same pattern as speech-to-text-bot's keep_typing.
+func keepChatAction(bot *tgbotapi.BotAPI, chatID int64, action string) (stop func()) {
+	done := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(4 * time.Second)
+		defer ticker.Stop()
+		for {
+			bot.Send(tgbotapi.NewChatAction(chatID, action))
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
+	return func() { close(done) }
+}
+
 func handleURL(bot *tgbotapi.BotAPI, chatID int64, url string) error {
-	bot.Send(tgbotapi.NewChatAction(chatID, "upload_photo"))
+	// "upload_document" shows as "sending a file…" — the most media-neutral
+	// of Telegram's chat actions (there's no generic "sending media").
+	stop := keepChatAction(bot, chatID, "upload_document")
+	defer stop()
 
 	dir, err := os.MkdirTemp("", "igbot-*")
 	if err != nil {
