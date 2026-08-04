@@ -180,9 +180,14 @@ func download(dir, url string) (files []string, caption string, missing int, err
 		}
 	}
 
+	// --write-thumbnail is how photos get downloaded: yt-dlp won't fetch
+	// Instagram images as media (github.com/yt-dlp/yt-dlp/issues/7569), but a
+	// photo post's highest-res "thumbnail" IS the photo, and this way it comes
+	// through yt-dlp's own HTTP stack — the same one that works for videos.
 	args := append(cookieArgs(),
 		"-o", filepath.Join(dir, "%(playlist_index|0)s-%(id)s.%(ext)s"),
-		"--write-info-json", "--ignore-no-formats-error", url)
+		"--write-info-json", "--ignore-no-formats-error",
+		"--write-thumbnail", "--convert-thumbnails", "jpg", url)
 	// Instagram rate-limits anonymous requests and then serves empty media
 	// responses for a short while; one delayed retry rides that out.
 	for attempt := 0; attempt < 2; attempt++ {
@@ -193,6 +198,7 @@ func download(dir, url string) (files []string, caption string, missing int, err
 		if runErr != nil {
 			errs = append(errs, "yt-dlp: "+lastLine(out))
 		}
+		removePosterImages(dir)
 		missing = fetchMissingPhotos(dir)
 		if files = collectMedia(dir); len(files) > 0 {
 			break
@@ -226,6 +232,29 @@ func lastLine(out []byte) string {
 		return "unknown error"
 	}
 	return lines[len(lines)-1]
+}
+
+// removePosterImages deletes the thumbnail images yt-dlp writes next to
+// video files: --write-thumbnail exists here to fetch photo posts, but it
+// also saves a poster frame for every real video, which would otherwise be
+// sent as an extra photo.
+func removePosterImages(dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	base := func(name string) string { return strings.TrimSuffix(name, filepath.Ext(name)) }
+	hasVideo := map[string]bool{}
+	for _, e := range entries {
+		if videoExts[strings.ToLower(filepath.Ext(e.Name()))] {
+			hasVideo[base(e.Name())] = true
+		}
+	}
+	for _, e := range entries {
+		if photoExts[strings.ToLower(filepath.Ext(e.Name()))] && hasVideo[base(e.Name())] {
+			os.Remove(filepath.Join(dir, e.Name()))
+		}
+	}
 }
 
 func collectMedia(dir string) []string {
@@ -310,7 +339,14 @@ func fetchMissingPhotos(dir string) (failed int) {
 }
 
 func downloadFile(url, dest string) error {
-	resp, err := httpClient.Get(url)
+	req, err := http.NewRequest("GET", url, nil)
+	if err != nil {
+		return err
+	}
+	// Instagram's CDN rejects non-browser user agents from some networks
+	// (Go's default UA works from residential IPs but not from servers).
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36")
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return err
 	}
