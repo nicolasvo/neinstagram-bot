@@ -20,32 +20,7 @@ import (
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 )
 
-// httpClient fetches media from Instagram's CDN. configureProxy points it
-// (and the downloader subprocesses, via proxyArgs) at MEDIA_PROXY so all
-// Instagram traffic can exit through a residential IP; Telegram API traffic
-// intentionally stays direct.
 var httpClient = &http.Client{Timeout: 60 * time.Second}
-
-func configureProxy() {
-	p := os.Getenv("MEDIA_PROXY")
-	if p == "" {
-		return
-	}
-	u, err := url.Parse(p)
-	if err != nil {
-		log.Fatalf("invalid MEDIA_PROXY %q: %v", p, err)
-	}
-	httpClient.Transport = &http.Transport{Proxy: http.ProxyURL(u)}
-}
-
-// proxyArgs passes MEDIA_PROXY to yt-dlp and gallery-dl, which share the
-// same --proxy flag.
-func proxyArgs() []string {
-	if p := os.Getenv("MEDIA_PROXY"); p != "" {
-		return []string{"--proxy", p}
-	}
-	return nil
-}
 
 var supportedURL = regexp.MustCompile(`https?://(?:www\.|mobile\.)?(?:instagram\.com|x\.com|twitter\.com)/\S+`)
 
@@ -61,8 +36,6 @@ var (
 const captionLimit = 1024
 
 func main() {
-	configureProxy()
-
 	// Debug mode: `instagram-bot <url>` runs the download step only and
 	// reports what would be sent, without touching Telegram.
 	if len(os.Args) > 1 {
@@ -197,7 +170,7 @@ func download(dir, url string) (files []string, caption string, missing int, err
 	var errs []string
 
 	if _, lookErr := exec.LookPath("gallery-dl"); lookErr == nil {
-		args := append(append(cookieArgs(), proxyArgs()...), "-D", dir, "--write-metadata", url)
+		args := append(cookieArgs(), "-D", dir, "--write-metadata", url)
 		out, runErr := exec.Command("gallery-dl", args...).CombinedOutput()
 		if runErr != nil {
 			errs = append(errs, "gallery-dl: "+lastLine(out))
@@ -207,7 +180,7 @@ func download(dir, url string) (files []string, caption string, missing int, err
 		}
 	}
 
-	args := append(append(cookieArgs(), proxyArgs()...),
+	args := append(cookieArgs(),
 		"-o", filepath.Join(dir, "%(playlist_index|0)s-%(id)s.%(ext)s"),
 		"--write-info-json", "--ignore-no-formats-error", url)
 	// Instagram rate-limits anonymous requests and then serves empty media

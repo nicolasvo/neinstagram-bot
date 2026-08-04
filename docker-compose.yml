@@ -1,30 +1,8 @@
 services:
-  # SOCKS5 tunnel to the Raspberry Pi (over Tailscale) so Instagram traffic
-  # exits through a residential IP instead of the server's — same pattern as
-  # divide-and-cover. Needs the host's SSH key authorized on the Pi.
-  tunnel:
-    image: alpine:latest
-    container_name: instagram-bot-tunnel
-    restart: always
-    command: >
-      sh -c "
-      apk add --no-cache openssh-client &&
-      while true; do
-        ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -N -D 0.0.0.0:1080 ${SSH_PROXY_USER:?set in .env}@${SSH_PROXY_HOST:?set in .env} || sleep 5
-      done
-      "
-    volumes:
-      - ${HOME}/.ssh:/root/.ssh:ro
-
   instagram-bot:
     build: .
-    container_name: instagram-bot
     env_file: .env
     restart: unless-stopped
-    environment:
-      MEDIA_PROXY: socks5://tunnel:1080
-    depends_on:
-      - tunnel
     # To use Instagram cookies, uncomment the volume below and set
     # INSTAGRAM_COOKIES_FILE=/cookies.txt in .env
     # volumes:
