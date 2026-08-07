@@ -60,6 +60,9 @@ var (
 
 const captionLimit = 1024
 
+// Instagram's CDN and API reject non-browser user agents from some networks.
+const browserUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
+
 func main() {
 	configureProxy()
 
@@ -101,6 +104,24 @@ func main() {
 	u := tgbotapi.NewUpdate(0)
 	u.Timeout = 30
 	for update := range bot.GetUpdatesChan(u) {
+		if cq := update.CallbackQuery; cq != nil {
+			bot.Request(tgbotapi.NewCallback(cq.ID, ""))
+			if len(allowed) > 0 && !allowed[cq.From.ID] {
+				continue
+			}
+			username, ok := strings.CutPrefix(cq.Data, "posts:")
+			if !ok || cq.Message == nil {
+				continue
+			}
+			go func(chatID int64, username string) {
+				if err := handleLastPost(bot, chatID, username); err != nil {
+					log.Printf("last post @%s: %v", username, err)
+					reply(bot, chatID, fmt.Sprintf("Couldn't fetch the last post of @%s\n%v", username, err))
+				}
+			}(cq.Message.Chat.ID, username)
+			continue
+		}
+
 		msg := update.Message
 		if msg == nil {
 			continue
@@ -120,6 +141,13 @@ func main() {
 			for _, url := range urls {
 				if twitterHost.MatchString(url) {
 					reply(bot, chatID, twitterHost.ReplaceAllString(url, "${1}xfixup.com/"))
+					continue
+				}
+				if user := instagramProfileUser(url); user != "" {
+					if err := handleProfile(bot, chatID, user); err != nil {
+						log.Printf("profile %s: %v", user, err)
+						reply(bot, chatID, fmt.Sprintf("Couldn't fetch profile @%s\n%v", user, err))
+					}
 					continue
 				}
 				if err := handleURL(bot, chatID, url); err != nil {
@@ -180,6 +208,133 @@ func keepChatAction(bot *tgbotapi.BotAPI, chatID int64, action string) (stop fun
 		}
 	}()
 	return func() { close(done) }
+}
+
+// instagramProfileUser returns the username when the link is a profile page
+// (instagram.com/<user>) rather than content, else "".
+func instagramProfileUser(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || !strings.HasSuffix(strings.ToLower(u.Hostname()), "instagram.com") {
+		return ""
+	}
+	segs := strings.Split(strings.Trim(u.Path, "/"), "/")
+	// Anything deeper than instagram.com/<user> is content (p/reel/tv/...),
+	// and top-level app pages aren't profiles.
+	if len(segs) != 1 || segs[0] == "" {
+		return ""
+	}
+	switch strings.ToLower(segs[0]) {
+	case "p", "reel", "reels", "tv", "stories", "share", "explore", "accounts":
+		return ""
+	}
+	return segs[0]
+}
+
+type igUser struct {
+	Username      string `json:"username"`
+	FullName      string `json:"full_name"`
+	Biography     string `json:"biography"`
+	ProfilePicURL string `json:"profile_pic_url_hd"`
+	Timeline      struct {
+		Edges []struct {
+			Node struct {
+				Shortcode string `json:"shortcode"`
+				IsVideo   bool   `json:"is_video"`
+			} `json:"node"`
+		} `json:"edges"`
+	} `json:"edge_owner_to_timeline_media"`
+}
+
+// fetchProfile queries Instagram's web_profile_info endpoint — one of the
+// few still served anonymously (requires the web app's X-IG-App-ID header).
+// The response also carries the account's ~12 most recent posts.
+func fetchProfile(username string) (igUser, error) {
+	var user igUser
+	req, err := http.NewRequest("GET",
+		"https://i.instagram.com/api/v1/users/web_profile_info/?username="+url.QueryEscape(username), nil)
+	if err != nil {
+		return user, err
+	}
+	req.Header.Set("User-Agent", browserUA)
+	req.Header.Set("X-IG-App-ID", "936619743392459")
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return user, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return user, fmt.Errorf("profile lookup failed: HTTP %d", resp.StatusCode)
+	}
+	var payload struct {
+		Data struct {
+			User igUser `json:"user"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		return user, fmt.Errorf("profile lookup: %w", err)
+	}
+	if payload.Data.User.Username == "" {
+		return user, fmt.Errorf("no such account: @%s", username)
+	}
+	return payload.Data.User, nil
+}
+
+// handleProfile replies with the account's profile photo, name and bio, plus
+// an inline button that expands into the account's last posts.
+func handleProfile(bot *tgbotapi.BotAPI, chatID int64, username string) error {
+	stop := keepChatAction(bot, chatID, "upload_document")
+	defer stop()
+
+	user, err := fetchProfile(username)
+	if err != nil {
+		return err
+	}
+
+	caption := strings.TrimSpace(fmt.Sprintf("%s (@%s)\n\n%s", user.FullName, user.Username, user.Biography))
+	keyboard := tgbotapi.NewInlineKeyboardMarkup(tgbotapi.NewInlineKeyboardRow(
+		tgbotapi.NewInlineKeyboardButtonData("Show last post", "posts:"+user.Username),
+	))
+
+	sendText := func() error {
+		m := tgbotapi.NewMessage(chatID, caption)
+		m.ReplyMarkup = keyboard
+		_, err := bot.Send(m)
+		return err
+	}
+	if user.ProfilePicURL == "" {
+		return sendText()
+	}
+
+	dir, err := os.MkdirTemp("", "igbot-profile-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	pic := filepath.Join(dir, username+".jpg")
+	if err := downloadFile(user.ProfilePicURL, pic); err != nil {
+		return sendText() // still deliver the text
+	}
+	p := tgbotapi.NewPhoto(chatID, tgbotapi.FilePath(pic))
+	p.Caption = caption
+	p.ReplyMarkup = keyboard
+	_, err = bot.Send(p)
+	return err
+}
+
+// handleLastPost sends the account's most recent post — skipping reels —
+// through the regular media pipeline.
+func handleLastPost(bot *tgbotapi.BotAPI, chatID int64, username string) error {
+	user, err := fetchProfile(username)
+	if err != nil {
+		return err
+	}
+	for _, edge := range user.Timeline.Edges {
+		if edge.Node.IsVideo {
+			continue
+		}
+		return handleURL(bot, chatID, "https://www.instagram.com/p/"+edge.Node.Shortcode+"/")
+	}
+	return fmt.Errorf("@%s has no recent non-reel posts", username)
 }
 
 func handleURL(bot *tgbotapi.BotAPI, chatID int64, url string) error {
@@ -393,9 +548,7 @@ func downloadFile(url, dest string) error {
 	if err != nil {
 		return err
 	}
-	// Instagram's CDN rejects non-browser user agents from some networks
-	// (Go's default UA works from residential IPs but not from servers).
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36")
+	req.Header.Set("User-Agent", browserUA)
 	resp, err := httpClient.Do(req)
 	if err != nil {
 		return err

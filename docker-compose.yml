@@ -1,19 +1,27 @@
 services:
-  # SOCKS5 tunnel to a residential machine (e.g. the Raspberry Pi over
-  # Tailscale) so Instagram traffic exits through its IP instead of the
-  # server's — same pattern as divide-and-cover. Needs the host's SSH key
-  # authorized on the target.
+  # Optional SOCKS5 tunnel to a residential machine (e.g. the Raspberry Pi
+  # over Tailscale) so Instagram traffic exits through its IP instead of the
+  # server's — same pattern as divide-and-cover. Enabled by setting
+  # SSH_PROXY_USER/SSH_PROXY_HOST in .env (needs the host's SSH key
+  # authorized on the target); when unset the tunnel idles and the bot
+  # talks to Instagram directly.
   tunnel:
     image: alpine:latest
     container_name: instagram-bot-tunnel
     restart: always
+    environment:
+      SSH_PROXY_USER: ${SSH_PROXY_USER:-}
+      SSH_PROXY_HOST: ${SSH_PROXY_HOST:-}
     command: >
-      sh -c "
-      apk add --no-cache openssh-client &&
+      sh -c '
+      if [ -z "$$SSH_PROXY_HOST" ] || [ -z "$$SSH_PROXY_USER" ]; then
+        echo "SSH_PROXY_USER/SSH_PROXY_HOST not set - tunnel disabled";
+        exec sleep infinity;
+      fi;
+      apk add --no-cache openssh-client;
       while true; do
-        ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -N -D 0.0.0.0:1080 ${SSH_PROXY_USER:?set in .env}@${SSH_PROXY_HOST:?set in .env} || sleep 5
-      done
-      "
+        ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -N -D 0.0.0.0:1080 "$$SSH_PROXY_USER@$$SSH_PROXY_HOST" || sleep 5;
+      done'
     volumes:
       - ${HOME}/.ssh:/root/.ssh:ro
 
@@ -23,7 +31,8 @@ services:
     env_file: .env
     restart: unless-stopped
     environment:
-      MEDIA_PROXY: socks5://tunnel:1080
+      # Routed through the tunnel only when an SSH proxy target is configured.
+      MEDIA_PROXY: ${SSH_PROXY_HOST:+socks5://tunnel:1080}
     depends_on:
       - tunnel
     # To use Instagram cookies, uncomment the volume below and set
