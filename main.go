@@ -47,11 +47,14 @@ func proxyArgs() []string {
 	return nil
 }
 
-var supportedURL = regexp.MustCompile(`https?://(?:www\.|mobile\.)?(?:instagram\.com|x\.com|twitter\.com)/\S+`)
+var supportedURL = regexp.MustCompile(`https?://(?:(?:www\.|mobile\.)?(?:instagram\.com|x\.com|twitter\.com)|(?:www\.|vm\.|vt\.|m\.)?tiktok\.com)/\S+`)
 
 // Twitter/X links aren't downloaded — they're rewritten to xfixup.com
 // (FixTweet), whose embed lets Telegram render the video/images inline.
 var twitterHost = regexp.MustCompile(`(?i)^(https?://)(?:www\.|mobile\.)?(?:x\.com|twitter\.com)/`)
+
+// TikTok links, including the vm./vt. short redirects yt-dlp resolves itself.
+var tiktokHost = regexp.MustCompile(`(?i)^https?://(?:[a-z0-9-]+\.)?tiktok\.com/`)
 
 var (
 	photoExts = map[string]bool{".jpg": true, ".jpeg": true, ".png": true, ".webp": true}
@@ -133,7 +136,7 @@ func main() {
 		text := strings.TrimSpace(msg.Text + " " + msg.Caption)
 		urls := findSupportedURLs(text)
 		if len(urls) == 0 {
-			reply(bot, msg.Chat.ID, "Send or forward me an Instagram or X/Twitter post link and I'll return its photos, videos and caption.")
+			reply(bot, msg.Chat.ID, "Send or forward me an Instagram, TikTok or X/Twitter post link and I'll return its photos, videos and caption.")
 			continue
 		}
 
@@ -141,6 +144,10 @@ func main() {
 			for _, url := range urls {
 				if twitterHost.MatchString(url) {
 					reply(bot, chatID, twitterHost.ReplaceAllString(url, "${1}xfixup.com/"))
+					continue
+				}
+				if tiktokProfile(url) {
+					reply(bot, chatID, "That's a TikTok profile — send me a link to a single video.")
 					continue
 				}
 				if user := instagramProfileUser(url); user != "" {
@@ -228,6 +235,21 @@ func instagramProfileUser(raw string) string {
 		return ""
 	}
 	return segs[0]
+}
+
+// tiktokProfile reports whether a TikTok link is an account page
+// (tiktok.com/@user) rather than a single video — yt-dlp would otherwise
+// happily start downloading the account's entire catalogue.
+func tiktokProfile(raw string) bool {
+	if !tiktokHost.MatchString(raw) {
+		return false
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	segs := strings.Split(strings.Trim(u.Path, "/"), "/")
+	return len(segs) == 1 && strings.HasPrefix(segs[0], "@")
 }
 
 type igUser struct {
@@ -374,7 +396,9 @@ func handleURL(bot *tgbotapi.BotAPI, chatID int64, url string) error {
 func download(dir, url string) (files []string, caption string, missing int, err error) {
 	var errs []string
 
-	if _, lookErr := exec.LookPath("gallery-dl"); lookErr == nil {
+	// TikTok skips gallery-dl: its TikTok extractor shells out to yt-dlp for
+	// the actual download anyway, so go straight there.
+	if _, lookErr := exec.LookPath("gallery-dl"); lookErr == nil && !tiktokHost.MatchString(url) {
 		args := append(append(cookieArgs(), proxyArgs()...), "-D", dir, "--write-metadata", url)
 		out, runErr := exec.Command("gallery-dl", args...).CombinedOutput()
 		if runErr != nil {
@@ -394,8 +418,13 @@ func download(dir, url string) (files []string, caption string, missing int, err
 		"--write-info-json", "--ignore-no-formats-error",
 		"--write-thumbnail", "--convert-thumbnails", "jpg", url)
 	// Instagram rate-limits anonymous requests and then serves empty media
-	// responses for a short while; one delayed retry rides that out.
-	for attempt := 0; attempt < 2; attempt++ {
+	// responses for a short while; one delayed retry rides that out. TikTok
+	// doesn't do this, so a failure there is final — don't stall for 20s.
+	attempts := 2
+	if tiktokHost.MatchString(url) {
+		attempts = 1
+	}
+	for attempt := 0; attempt < attempts; attempt++ {
 		if attempt > 0 {
 			time.Sleep(20 * time.Second)
 		}
