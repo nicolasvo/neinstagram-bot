@@ -9,11 +9,21 @@ The bot long-polls Telegram, extracts `instagram.com` and `tiktok.com` URLs
 from incoming messages, and shells out to
 [gallery-dl](https://github.com/mikf/gallery-dl)
 (with [yt-dlp](https://github.com/yt-dlp/yt-dlp) as a fallback for videos) to
-download the media and metadata into a temp dir. TikTok links — including the
-`vm.tiktok.com`/`vt.tiktok.com` short redirects, which yt-dlp resolves itself —
-skip gallery-dl and go straight to yt-dlp. Media is sent back as albums
+download the media and metadata into a temp dir. Media is sent back as albums
 of up to 10 items; the post caption goes on the first item, or as a separate
 message if it exceeds Telegram's 1024-char caption limit.
+
+TikTok takes a different route. TikTok login-walls anonymous access to its own
+API — even for public videos — so yt-dlp can only fetch them with a logged-in
+`sessionid` cookie. Instead, TikTok links (including the `vm.`/`vt.` short
+redirects) are resolved through [tikwm](https://www.tikwm.com)'s public API,
+which returns plain CDN URLs the bot then fetches itself, so `MEDIA_PROXY`
+still applies. Photo-mode (slideshow) posts come back as a gallery.
+
+**This means every TikTok link you send is also sent to tikwm.com.** If you'd
+rather not use a third party, configure cookies for a TikTok-logged-in session
+(below) — the bot then prefers yt-dlp and only falls back to tikwm if that
+fails.
 
 ## Setup
 
@@ -45,11 +55,19 @@ downloaders with your own session. Use a throwaway account if you're worried
 about Instagram flagging automated access — this kind of scraping is against
 their ToS, so keep it to personal use.
 
-TikTok has been tightening the same way: yt-dlp increasingly answers with
-"TikTok is requiring login for access to this content" for anonymous requests,
-and none of the extractor-arg workarounds (`api_hostname`, `app_info`) get
-around it. The fix is the same — point `COOKIES_FROM_BROWSER` /
-`INSTAGRAM_COOKIES_FILE` at a browser session that's logged into TikTok.
+TikTok is stricter still, but cookies are **optional** there because of the
+tikwm fallback described above. yt-dlp answers anonymous TikTok requests with
+"TikTok is requiring login for access to this content", and none of these get
+around it (all verified against a public video on 2026-08-21):
+
+- upgrading yt-dlp to the current release (2026.8.19)
+- the `api_hostname`, `app_info` and `impersonate` extractor args
+- anonymous device cookies (`ttwid`, `msToken`) exported from a browser
+- the `/embed/v2/` page (client-rendered, carries no media URL)
+- the unsigned mobile API (`aweme/v1/feed`), which answers `429 ratelimit`
+
+Only a real logged-in `sessionid` works. Set one up if you want to avoid
+tikwm; otherwise TikTok works out of the box with no cookies at all.
 
 ## Limits
 
@@ -57,3 +75,5 @@ around it. The fix is the same — point `COOKIES_FROM_BROWSER` /
 - Stories and highlights need cookies (they're login-gated).
 - TikTok account links (`tiktok.com/@user`) are rejected on purpose — send a
   single video, otherwise yt-dlp would start pulling the whole account.
+- TikTok downloads depend on tikwm.com being up (unless you configure cookies).
+  It's an unofficial third-party service and could rate-limit or disappear.

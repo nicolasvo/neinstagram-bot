@@ -35,7 +35,9 @@ services:
       MEDIA_PROXY: ${SSH_PROXY_HOST:+socks5://tunnel:1080}
     depends_on:
       - tunnel
-    # To use Instagram cookies, uncomment the volume below and set
-    # INSTAGRAM_COOKIES_FILE=/cookies.txt in .env
+    # To use cookies (Instagram and/or TikTok — one file can hold both),
+    # uncomment the volume below and set INSTAGRAM_COOKIES_FILE=/cookies.txt
+    # in .env. TikTok login-walls anonymous requests, so this is effectively
+    # required for TikTok links.
     # volumes:
     #   - ./cookies.txt:/cookies.txt:ro

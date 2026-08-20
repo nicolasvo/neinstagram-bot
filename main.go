@@ -396,6 +396,18 @@ func handleURL(bot *tgbotapi.BotAPI, chatID int64, url string) error {
 func download(dir, url string) (files []string, caption string, missing int, err error) {
 	var errs []string
 
+	// TikTok: without a logged-in sessionid yt-dlp can't get past the login
+	// wall, so tikwm is the working path. When cookies ARE configured, prefer
+	// yt-dlp (official route, nothing leaves for a third party) and keep tikwm
+	// as the fallback below.
+	if tiktokHost.MatchString(url) && cookieArgs() == nil {
+		files, caption, tErr := downloadTikTok(dir, url)
+		if tErr == nil {
+			return files, caption, 0, nil
+		}
+		errs = append(errs, "tikwm: "+tErr.Error())
+	}
+
 	// TikTok skips gallery-dl: its TikTok extractor shells out to yt-dlp for
 	// the actual download anyway, so go straight there.
 	if _, lookErr := exec.LookPath("gallery-dl"); lookErr == nil && !tiktokHost.MatchString(url) {
@@ -442,7 +454,133 @@ func download(dir, url string) (files []string, caption string, missing int, err
 	if len(files) > 0 || caption != "" {
 		return files, caption, missing, nil
 	}
-	return nil, "", 0, fmt.Errorf("%s", strings.Join(errs, "\n"))
+	// Cookies were configured but yt-dlp still failed (expired session, or a
+	// video it can't reach) — fall back to tikwm rather than giving up.
+	if tiktokHost.MatchString(url) && cookieArgs() != nil {
+		files, caption, tErr := downloadTikTok(dir, url)
+		if tErr == nil {
+			return files, caption, 0, nil
+		}
+		errs = append(errs, "tikwm: "+tErr.Error())
+	}
+	return nil, "", 0, fmt.Errorf("%s", withCookieHint(strings.Join(errs, "\n")))
+}
+
+// tikwmResp is the subset we need of tikwm.com's response. "play" is the
+// watermark-free MP4, "hdplay" the higher-bitrate one; "images" is non-empty
+// for TikTok photo-mode (slideshow) posts, which have no video at all.
+type tikwmResp struct {
+	Code int    `json:"code"`
+	Msg  string `json:"msg"`
+	Data struct {
+		ID     string   `json:"id"`
+		Title  string   `json:"title"`
+		Play   string   `json:"play"`
+		HDPlay string   `json:"hdplay"`
+		Images []string `json:"images"`
+	} `json:"data"`
+}
+
+// tikwmFetch performs one tikwm API lookup.
+func tikwmFetch(link string) (tikwmResp, error) {
+	var r tikwmResp
+	req, err := http.NewRequest("GET",
+		"https://www.tikwm.com/api/?hd=1&url="+url.QueryEscape(link), nil)
+	if err != nil {
+		return r, err
+	}
+	req.Header.Set("User-Agent", browserUA)
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return r, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return r, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&r); err != nil {
+		return r, err
+	}
+	if r.Code != 0 {
+		return r, fmt.Errorf("%s", r.Msg)
+	}
+	return r, nil
+}
+
+// downloadTikTok resolves a TikTok post through tikwm's public API.
+// TikTok login-walls anonymous access to its own API — even for public videos
+// (their oEmbed endpoint still serves the caption, but no media URL) — so
+// yt-dlp can only fetch them with a logged-in sessionid cookie. tikwm does the
+// authenticated resolution server-side and hands back plain CDN URLs, which we
+// then fetch through httpClient so MEDIA_PROXY still applies.
+//
+// The tradeoff: every TikTok link is sent to a third party. When cookies are
+// configured, download() prefers yt-dlp and never calls this.
+func downloadTikTok(dir, link string) (files []string, caption string, err error) {
+	// One retry: a single run during testing came back successful but with an
+	// empty title, which never reproduced. Cheap insurance against a flaky
+	// upstream, same as fetchMissingPhotos does for CDN fetches.
+	r, err := tikwmFetch(link)
+	if err != nil || (r.Data.Title == "" && r.Data.Play == "" && len(r.Data.Images) == 0) {
+		time.Sleep(2 * time.Second)
+		if retry, retryErr := tikwmFetch(link); retryErr == nil {
+			r, err = retry, nil
+		}
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	caption = r.Data.Title
+
+	id := r.Data.ID
+	if id == "" {
+		id = "tiktok"
+	}
+	if len(r.Data.Images) > 0 { // photo-mode post: send the stills as a gallery
+		for i, img := range r.Data.Images {
+			dest := filepath.Join(dir, fmt.Sprintf("%03d-%s.jpg", i+1, id))
+			if err := downloadFile(img, dest); err != nil {
+				log.Printf("tiktok image %d: %v", i+1, err)
+				continue
+			}
+			files = append(files, dest)
+		}
+		if len(files) == 0 {
+			return nil, caption, fmt.Errorf("no images could be downloaded")
+		}
+		return files, caption, nil
+	}
+
+	src := r.Data.HDPlay
+	if src == "" {
+		src = r.Data.Play
+	}
+	if src == "" {
+		return nil, caption, fmt.Errorf("no media URL in response")
+	}
+	dest := filepath.Join(dir, id+".mp4")
+	if err := downloadFile(src, dest); err != nil {
+		return nil, caption, err
+	}
+	return []string{dest}, caption, nil
+}
+
+// loginWall matches the downloaders' "you need to be logged in" failures.
+// Instagram and TikTok word it differently, but the fix is the same for both.
+var loginWall = regexp.MustCompile(`(?i)requir(?:ing|es|ed) login|login required|rate-?limit`)
+
+// withCookieHint turns a raw downloader error into something actionable —
+// the raw text tells you to pass cookies but not which knob this bot exposes.
+func withCookieHint(msg string) string {
+	if !loginWall.MatchString(msg) {
+		return msg
+	}
+	if cookieArgs() == nil {
+		return msg + "\n\n⚠️ No cookies are configured. Set INSTAGRAM_COOKIES_FILE " +
+			"(or COOKIES_FROM_BROWSER) to a session logged into that site — see the README."
+	}
+	return msg + "\n\n⚠️ The configured cookies were rejected — they may have expired " +
+		"or not cover this site. Export a fresh cookies.txt."
 }
 
 // cookieArgs builds authentication flags shared by both downloaders from
