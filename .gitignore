@@ -2,3 +2,4 @@ instagram-bot
 cookies.txt
 .env
 bot.log
+.env.bak-*

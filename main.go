@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -38,6 +39,37 @@ func configureProxy() {
 	httpClient.Transport = &http.Transport{Proxy: http.ProxyURL(u)}
 }
 
+// apiEndpoint returns the Bot API endpoint template. TELEGRAM_API_ROOT points
+// at a self-hosted local Bot API server (e.g. http://telegram-bot-api:8081),
+// which raises the upload limit from 50 MB to 2000 MB; unset means the cloud
+// API. Telegram traffic deliberately ignores MEDIA_PROXY either way.
+func apiEndpoint() string {
+	root := strings.TrimRight(os.Getenv("TELEGRAM_API_ROOT"), "/")
+	if root == "" {
+		return tgbotapi.APIEndpoint
+	}
+	return root + "/bot%s/%s"
+}
+
+// dialTelegram connects to the Bot API, retrying for a minute. A local Bot
+// API server needs a few seconds to initialise, and compose starts us
+// alongside it, so the first attempts can legitimately fail.
+func dialTelegram(token, endpoint string) (*tgbotapi.BotAPI, error) {
+	var err error
+	for attempt := 0; attempt < 20; attempt++ {
+		var bot *tgbotapi.BotAPI
+		if bot, err = tgbotapi.NewBotAPIWithAPIEndpoint(token, endpoint); err == nil {
+			return bot, nil
+		}
+		if endpoint == tgbotapi.APIEndpoint {
+			return nil, err // cloud API is always up; don't mask a bad token
+		}
+		log.Printf("waiting for Bot API server: %v", err)
+		time.Sleep(3 * time.Second)
+	}
+	return nil, err
+}
+
 // proxyArgs passes MEDIA_PROXY to yt-dlp and gallery-dl, which share the
 // same --proxy flag.
 func proxyArgs() []string {
@@ -63,11 +95,33 @@ var (
 
 const captionLimit = 1024
 
+// telegramUploadLimit is the ceiling for bot uploads; going over it fails the
+// send with "Request Entity Too Large". The cloud Bot API caps it at 50 MB,
+// but a self-hosted local server (TELEGRAM_API_ROOT) raises it to 2000 MB —
+// main() bumps this at startup when one is configured.
+var telegramUploadLimit int64 = 50 << 20
+
+const localUploadLimit int64 = 2000 << 20
+
+func uploadLimitMB() int64 { return telegramUploadLimit >> 20 }
+
+// errTooLarge marks media that exceeds telegramUploadLimit. It's a dead end,
+// not a download failure, so download() returns it instead of falling through
+// to another downloader that would fetch the same oversized file.
+var errTooLarge = errors.New("over the Telegram upload limit")
+
 // Instagram's CDN and API reject non-browser user agents from some networks.
 const browserUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
 
 func main() {
 	configureProxy()
+
+	// Resolved before the debug branch so `instagram-bot <url>` enforces the
+	// same size ceiling the running bot would.
+	endpoint := apiEndpoint()
+	if endpoint != tgbotapi.APIEndpoint {
+		telegramUploadLimit = localUploadLimit
+	}
 
 	// Debug mode: `instagram-bot <url>` runs the download step only and
 	// reports what would be sent, without touching Telegram.
@@ -96,7 +150,12 @@ func main() {
 		log.Fatal("TELEGRAM_BOT_TOKEN is not set")
 	}
 
-	bot, err := tgbotapi.NewBotAPI(token)
+	if endpoint != tgbotapi.APIEndpoint {
+		log.Printf("using local Bot API server at %s (upload limit %d MB)",
+			os.Getenv("TELEGRAM_API_ROOT"), uploadLimitMB())
+	}
+
+	bot, err := dialTelegram(token, endpoint)
 	if err != nil {
 		log.Fatalf("telegram auth failed: %v", err)
 	}
@@ -381,8 +440,19 @@ func handleURL(bot *tgbotapi.BotAPI, chatID int64, url string) error {
 	if missing > 0 {
 		reply(bot, chatID, fmt.Sprintf("⚠️ %d media item(s) couldn't be downloaded", missing))
 	}
+	// Telegram rejects oversized uploads with "Request Entity Too Large",
+	// which fails the whole album — drop those and send the rest.
+	files, tooBig := splitOversized(files)
+	for _, mb := range tooBig {
+		reply(bot, chatID, fmt.Sprintf("⚠️ Skipped a %.0f MB file — over the %d MB upload limit",
+			mb, uploadLimitMB()))
+	}
 	if len(files) == 0 {
-		// Text-only post (or media behind a login wall): send what we have.
+		// Text-only post, media behind a login wall, or everything was too
+		// big to upload (already reported above) — send what we have.
+		if caption == "" {
+			return nil
+		}
 		for _, part := range splitText(caption, 4096) {
 			reply(bot, chatID, part)
 		}
@@ -404,6 +474,9 @@ func download(dir, url string) (files []string, caption string, missing int, err
 		files, caption, tErr := downloadTikTok(dir, url)
 		if tErr == nil {
 			return files, caption, 0, nil
+		}
+		if errors.Is(tErr, errTooLarge) {
+			return nil, caption, 0, tErr
 		}
 		errs = append(errs, "tikwm: "+tErr.Error())
 	}
@@ -461,6 +534,9 @@ func download(dir, url string) (files []string, caption string, missing int, err
 		if tErr == nil {
 			return files, caption, 0, nil
 		}
+		if errors.Is(tErr, errTooLarge) {
+			return nil, caption, 0, tErr
+		}
 		errs = append(errs, "tikwm: "+tErr.Error())
 	}
 	return nil, "", 0, fmt.Errorf("%s", withCookieHint(strings.Join(errs, "\n")))
@@ -469,16 +545,43 @@ func download(dir, url string) (files []string, caption string, missing int, err
 // tikwmResp is the subset we need of tikwm.com's response. "play" is the
 // watermark-free MP4, "hdplay" the higher-bitrate one; "images" is non-empty
 // for TikTok photo-mode (slideshow) posts, which have no video at all.
+type tikwmData struct {
+	ID     string   `json:"id"`
+	Title  string   `json:"title"`
+	Play   string   `json:"play"`
+	HDPlay string   `json:"hdplay"`
+	Size   int64    `json:"size"`
+	HDSize int64    `json:"hd_size"`
+	Images []string `json:"images"`
+}
+
 type tikwmResp struct {
-	Code int    `json:"code"`
-	Msg  string `json:"msg"`
-	Data struct {
-		ID     string   `json:"id"`
-		Title  string   `json:"title"`
-		Play   string   `json:"play"`
-		HDPlay string   `json:"hdplay"`
-		Images []string `json:"images"`
-	} `json:"data"`
+	Code int       `json:"code"`
+	Msg  string    `json:"msg"`
+	Data tikwmData `json:"data"`
+}
+
+// pickTikTokVideo chooses which render to fetch. tikwm reports each one's
+// size up front, so an oversized video can be caught before spending the
+// bandwidth: prefer HD when it fits under Telegram's cap, fall back to the
+// standard render when HD doesn't, and otherwise return the smaller of the
+// two so the size reported to the user is the best case.
+func pickTikTokVideo(d tikwmData) (src string, size int64) {
+	fits := func(n int64) bool { return n > 0 && n <= telegramUploadLimit }
+	switch {
+	case d.HDPlay != "" && fits(d.HDSize):
+		return d.HDPlay, d.HDSize
+	case d.Play != "" && fits(d.Size):
+		return d.Play, d.Size
+	case d.HDPlay != "" && d.Play != "" && d.HDSize > 0 && d.Size > 0:
+		if d.HDSize <= d.Size {
+			return d.HDPlay, d.HDSize
+		}
+		return d.Play, d.Size
+	case d.HDPlay != "":
+		return d.HDPlay, d.HDSize
+	}
+	return d.Play, d.Size
 }
 
 // tikwmFetch performs one tikwm API lookup.
@@ -551,12 +654,15 @@ func downloadTikTok(dir, link string) (files []string, caption string, err error
 		return files, caption, nil
 	}
 
-	src := r.Data.HDPlay
-	if src == "" {
-		src = r.Data.Play
-	}
+	src, size := pickTikTokVideo(r.Data)
 	if src == "" {
 		return nil, caption, fmt.Errorf("no media URL in response")
+	}
+	if size > telegramUploadLimit {
+		// tikwm reports the size up front, so don't spend the bandwidth
+		// pulling a file Telegram will refuse.
+		return nil, caption, fmt.Errorf("video is %.0f MB — %w of %d MB",
+			float64(size)/(1<<20), errTooLarge, uploadLimitMB())
 	}
 	dest := filepath.Join(dir, id+".mp4")
 	if err := downloadFile(src, dest); err != nil {
@@ -653,6 +759,19 @@ func collectMedia(dir string) []string {
 		return a < b
 	})
 	return files
+}
+
+// splitOversized separates out files Telegram will refuse to upload,
+// returning the sendable ones plus the sizes (in MB) of those dropped.
+func splitOversized(files []string) (ok []string, tooBigMB []float64) {
+	for _, f := range files {
+		if fi, err := os.Stat(f); err == nil && fi.Size() > telegramUploadLimit {
+			tooBigMB = append(tooBigMB, float64(fi.Size())/(1<<20))
+			continue
+		}
+		ok = append(ok, f)
+	}
+	return ok, tooBigMB
 }
 
 func leadingInt(s string) (int, bool) {

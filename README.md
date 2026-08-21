@@ -44,6 +44,9 @@ TELEGRAM_BOT_TOKEN=123456:ABC... go run .
 | `ALLOWED_USER_IDS` | Optional comma-separated Telegram user IDs. If set, everyone else is ignored. Get yours from [@userinfobot](https://t.me/userinfobot). |
 | `INSTAGRAM_COOKIES_FILE` | Optional path to a Netscape-format `cookies.txt` exported from a logged-in session. Despite the name it's passed to both downloaders for every site, so one file can carry Instagram and TikTok cookies together. |
 | `COOKIES_FROM_BROWSER` | Optional browser name (`chrome`, `firefox`, `safari`) to read cookies from directly — again for all sites, not just Instagram. |
+| `TELEGRAM_API_ROOT` | Optional base URL of a local Bot API server (e.g. `http://telegram-bot-api:8081`). Unset means the cloud API. Under docker compose this is set for you — see below. |
+| `TELEGRAM_API_ID` / `TELEGRAM_API_HASH` | Telegram *application* credentials from [my.telegram.org/apps](https://my.telegram.org/apps), used only by the local Bot API server. Not the bot token. |
+| `COMPOSE_PROFILES` | Read by docker compose, not the bot. Set to `local-api` to start the local Bot API server alongside it. |
 
 ## Instagram and TikTok auth (read this when downloads fail)
 
@@ -69,9 +72,59 @@ around it (all verified against a public video on 2026-08-21):
 Only a real logged-in `sessionid` works. Set one up if you want to avoid
 tikwm; otherwise TikTok works out of the box with no cookies at all.
 
+## Raising the 50 MB cap (local Bot API server)
+
+The cloud Bot API refuses bot uploads over 50 MB with "Request Entity Too
+Large", which rules out longer videos. Running your own
+[Bot API server](https://github.com/tdlib/telegram-bot-api) with `--local`
+raises the ceiling to 2000 MB. It ships as an optional compose profile.
+
+1. Get an `api_id` / `api_hash` from
+   [my.telegram.org/apps](https://my.telegram.org/apps). These are Telegram
+   **application** credentials tied to your phone number — not the bot token.
+2. Put them in `.env`, and switch the profile on:
+
+   ```sh
+   TELEGRAM_API_ID=1234567
+   TELEGRAM_API_HASH=0123456789abcdef0123456789abcdef
+   COMPOSE_PROFILES=local-api
+   ```
+
+3. **Log the bot out of the cloud API** — this step is mandatory. Until you
+   do, there is no guarantee the bot receives updates from a local server:
+
+   ```sh
+   curl "https://api.telegram.org/bot<YOUR_TOKEN>/logOut"
+   ```
+
+   Note this is one-way for a while: you can log in on the local server
+   immediately, but **cannot return to the cloud API for 10 minutes**. Use
+   `logOut` only when migrating — for ordinary restarts it isn't needed.
+
+4. `docker compose up -d --build`
+
+The bot detects the server through `TELEGRAM_API_ROOT` (compose sets it
+automatically whenever `TELEGRAM_API_ID` is present), raises its internal
+limit to 2000 MB, and logs `using local Bot API server`. It retries the
+connection for a minute at startup, since the server needs a few seconds to
+initialise.
+
+To go back to the cloud API, clear `COMPOSE_PROFILES` and `TELEGRAM_API_ID` in
+`.env` and recreate — the bot falls back to the 50 MB ceiling on its own.
+
+The image used is the community build
+[`aiogram/telegram-bot-api`](https://github.com/aiogram/telegram-bot-api);
+the upstream project publishes no official image.
+
 ## Limits
 
-- Telegram bots can upload files up to **50 MB**; longer videos will fail to send.
+- Telegram bots can upload files up to **50 MB** on the cloud API, or
+  **2000 MB** with the local Bot API server described above. Over the limit
+  the bot reports the size instead of failing with a raw "Request Entity Too
+  Large". For TikTok this is caught before downloading (tikwm reports each
+  render's size up front) and the smaller render is preferred when the HD one
+  wouldn't fit. In a mixed album, oversized items are skipped and the rest go
+  through.
 - Stories and highlights need cookies (they're login-gated).
 - TikTok account links (`tiktok.com/@user`) are rejected on purpose — send a
   single video, otherwise yt-dlp would start pulling the whole account.
