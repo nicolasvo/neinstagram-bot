@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +17,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -110,8 +113,10 @@ func uploadLimitMB() int64 { return telegramUploadLimit >> 20 }
 // to another downloader that would fetch the same oversized file.
 var errTooLarge = errors.New("over the Telegram upload limit")
 
-// Instagram's CDN and API reject non-browser user agents from some networks.
-const browserUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
+// Instagram's CDN and API reject non-browser user agents from some networks —
+// a stale Chrome version is enough for the API to answer "useragent mismatch",
+// so this tracks a current release (same UA gallery-dl defaults to).
+const browserUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36"
 
 func main() {
 	configureProxy()
@@ -126,6 +131,19 @@ func main() {
 	// Debug mode: `instagram-bot <url>` runs the download step only and
 	// reports what would be sent, without touching Telegram.
 	if len(os.Args) > 1 {
+		// Profile links go through the lookup path, not the downloader —
+		// gallery-dl would otherwise start pulling the whole account.
+		if user := instagramProfileUser(os.Args[1]); user != "" {
+			p, err := fetchProfile(user)
+			if err != nil {
+				log.Fatalf("%v", err)
+			}
+			fmt.Printf("@%s — %s\n%s\npic: %.100s\n", p.Username, p.FullName, p.Biography, p.ProfilePicURL)
+			for _, e := range p.Timeline.Edges {
+				fmt.Printf("post %s video=%v\n", e.Node.Shortcode, e.Node.IsVideo)
+			}
+			return
+		}
 		dir, err := os.MkdirTemp("", "igbot-test-*")
 		if err != nil {
 			log.Fatal(err)
@@ -317,47 +335,279 @@ type igUser struct {
 	Biography     string `json:"biography"`
 	ProfilePicURL string `json:"profile_pic_url_hd"`
 	Timeline      struct {
-		Edges []struct {
-			Node struct {
-				Shortcode string `json:"shortcode"`
-				IsVideo   bool   `json:"is_video"`
-			} `json:"node"`
-		} `json:"edges"`
+		Edges []igEdge `json:"edges"`
 	} `json:"edge_owner_to_timeline_media"`
 }
 
-// fetchProfile queries Instagram's web_profile_info endpoint — one of the
-// few still served anonymously (requires the web app's X-IG-App-ID header).
-// The response also carries the account's ~12 most recent posts.
-func fetchProfile(username string) (igUser, error) {
-	var user igUser
-	req, err := http.NewRequest("GET",
-		"https://i.instagram.com/api/v1/users/web_profile_info/?username="+url.QueryEscape(username), nil)
-	if err != nil {
-		return user, err
+type igEdge struct {
+	Node igPost `json:"node"`
+}
+
+type igPost struct {
+	Shortcode string `json:"shortcode"`
+	IsVideo   bool   `json:"is_video"`
+}
+
+// errNoAccount marks a username Instagram doesn't know — a dead end, so the
+// fallbacks in fetchProfile stop instead of asking the next surface.
+var errNoAccount = errors.New("no such account")
+
+// errUnauthorized marks Instagram's soft block: it answers 401 (sometimes 403)
+// to anonymous callers whose IP has been making API requests, even for public
+// accounts. Carried up so the reply can suggest cookies.
+var errUnauthorized = errors.New("unauthorized")
+
+// instagramCookies parses the Netscape cookies.txt at INSTAGRAM_COOKIES_FILE
+// and returns its instagram.com cookies. The downloaders receive the file
+// itself (cookieArgs); our own API calls need the values, so a configured
+// session authenticates profile lookups too. Read once — the file is mounted
+// read-only, and a bad path shouldn't log on every lookup.
+var instagramCookies = sync.OnceValue(func() []*http.Cookie {
+	f := os.Getenv("INSTAGRAM_COOKIES_FILE")
+	if f == "" {
+		return nil
 	}
+	data, err := os.ReadFile(f)
+	if err != nil {
+		log.Printf("cookies file %s: %v", f, err)
+		return nil
+	}
+	var cookies []*http.Cookie
+	for _, line := range strings.Split(string(data), "\n") {
+		// "#HttpOnly_" is a comment-looking prefix on real cookie lines.
+		line = strings.TrimPrefix(strings.TrimSpace(line), "#HttpOnly_")
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		// domain, includeSubdomains, path, secure, expiry, name, value
+		fields := strings.Split(line, "\t")
+		if len(fields) != 7 || !strings.Contains(fields[0], "instagram.com") {
+			continue
+		}
+		cookies = append(cookies, &http.Cookie{Name: fields[5], Value: fields[6]})
+	}
+	return cookies
+})
+
+// igRequest builds a request Instagram's web frontend would recognise. The
+// csrftoken cookie is self-issued and echoed back in X-CSRFToken — Instagram
+// only checks that the two match, which is how the logged-out web app and
+// gallery-dl bootstrap themselves.
+func igRequest(rawurl, referer string, api bool) (*http.Request, error) {
+	req, err := http.NewRequest("GET", rawurl, nil)
+	if err != nil {
+		return nil, err
+	}
+	csrf := randomHex(16)
 	req.Header.Set("User-Agent", browserUA)
-	req.Header.Set("X-IG-App-ID", "936619743392459")
+	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
+	req.Header.Set("Referer", referer)
+	if api {
+		req.Header.Set("Accept", "*/*")
+		req.Header.Set("X-IG-App-ID", "936619743392459")
+		req.Header.Set("X-ASBD-ID", "129477")
+		req.Header.Set("X-IG-WWW-Claim", "0")
+		req.Header.Set("X-CSRFToken", csrf)
+		req.Header.Set("X-Requested-With", "XMLHttpRequest")
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		req.Header.Set("Sec-Fetch-Mode", "cors")
+		req.Header.Set("Sec-Fetch-Dest", "empty")
+	} else {
+		req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+		req.Header.Set("Sec-Fetch-Site", "none")
+		req.Header.Set("Sec-Fetch-Mode", "navigate")
+		req.Header.Set("Sec-Fetch-Dest", "document")
+	}
+	req.AddCookie(&http.Cookie{Name: "csrftoken", Value: csrf})
+	for _, c := range instagramCookies() {
+		if c.Name == "csrftoken" {
+			// A real session's token has to match the header we send.
+			req.Header.Set("X-CSRFToken", c.Value)
+		}
+		req.AddCookie(c)
+	}
+	return req, nil
+}
+
+// randomHex returns n random bytes hex-encoded, for the self-issued
+// csrftoken.
+func randomHex(n int) string {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		return "0123456789abcdef0123456789abcdef"[:n*2]
+	}
+	return hex.EncodeToString(b)
+}
+
+// igFetch performs one Instagram request and returns the body, mapping the
+// statuses that mean "we're being blocked" onto errUnauthorized.
+func igFetch(rawurl, referer string, api bool) ([]byte, error) {
+	req, err := igRequest(rawurl, referer, api)
+	if err != nil {
+		return nil, err
+	}
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return user, err
+		return nil, err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return user, fmt.Errorf("profile lookup failed: HTTP %d", resp.StatusCode)
+	switch resp.StatusCode {
+	case http.StatusOK:
+	case http.StatusNotFound:
+		return nil, errNoAccount
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusTooManyRequests:
+		return nil, fmt.Errorf("%w: HTTP %d", errUnauthorized, resp.StatusCode)
+	default:
+		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	// Profile pages are ~700 KB of inline JSON; cap the read so a redirect to
+	// something unbounded can't run us out of memory.
+	return io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+}
+
+// fetchProfile looks up an account's name, bio, avatar and recent posts.
+//
+// web_profile_info used to answer any caller that sent the web app's
+// X-IG-App-ID header, but Instagram now soft-blocks unauthenticated requests —
+// a server IP that has made a handful of them gets HTTP 401 even for public
+// accounts. So we try three surfaces in turn: the API on www, the same API on
+// i.instagram.com, and finally the profile page itself, whose inline JSON
+// carries the same fields and is served more freely. Cookies from
+// INSTAGRAM_COOKIES_FILE, when configured, are sent with all three.
+func fetchProfile(username string) (igUser, error) {
+	var user igUser
+	attempts := []struct {
+		label string
+		fetch func() (igUser, error)
+	}{
+		{"www.instagram.com", func() (igUser, error) { return fetchProfileAPI("www.instagram.com", username) }},
+		{"i.instagram.com", func() (igUser, error) { return fetchProfileAPI("i.instagram.com", username) }},
+		{"profile page", func() (igUser, error) { return fetchProfileHTML(username) }},
+	}
+	var errs []string
+	blocked := 0
+	for _, a := range attempts {
+		u, err := a.fetch()
+		if err == nil {
+			return u, nil
+		}
+		if errors.Is(err, errNoAccount) {
+			return user, fmt.Errorf("%w: @%s", errNoAccount, username)
+		}
+		if errors.Is(err, errUnauthorized) {
+			blocked++
+		}
+		errs = append(errs, fmt.Sprintf("%s: %v", a.label, err))
+	}
+	// Every surface refusing means Instagram is blocking this IP rather than
+	// anything being wrong with the request — say that once instead of
+	// repeating the same status three times.
+	if blocked == len(attempts) {
+		return user, fmt.Errorf("%s", withCookieHint(
+			"Instagram is refusing anonymous requests from this IP (HTTP 401)"))
+	}
+	return user, fmt.Errorf("profile lookup failed\n%s", withCookieHint(strings.Join(errs, "\n")))
+}
+
+// fetchProfileAPI queries web_profile_info, which also returns the account's
+// ~12 most recent posts.
+func fetchProfileAPI(host, username string) (igUser, error) {
+	var user igUser
+	body, err := igFetch(
+		"https://"+host+"/api/v1/users/web_profile_info/?username="+url.QueryEscape(username),
+		"https://www.instagram.com/"+username+"/", true)
+	if err != nil {
+		return user, err
 	}
 	var payload struct {
 		Data struct {
 			User igUser `json:"user"`
 		} `json:"data"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
-		return user, fmt.Errorf("profile lookup: %w", err)
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return user, fmt.Errorf("bad response: %w", err)
 	}
 	if payload.Data.User.Username == "" {
-		return user, fmt.Errorf("no such account: @%s", username)
+		return user, errNoAccount
 	}
 	return payload.Data.User, nil
+}
+
+// fetchProfileHTML scrapes the fields we need out of the profile page's inline
+// JSON. It's the last resort: the page ships the same user record the API
+// returns, but spread across several <script> payloads, so we pick out
+// individual fields rather than parsing the whole document.
+func fetchProfileHTML(username string) (igUser, error) {
+	var user igUser
+	body, err := igFetch("https://www.instagram.com/"+url.PathEscape(username)+"/",
+		"https://www.instagram.com/", false)
+	if err != nil {
+		return user, err
+	}
+	html := string(body)
+	rec := profileRecord(html, username)
+	if rec == "" {
+		// Served, but without the account's record — a login wall, or a
+		// redirect to one. A username that doesn't exist comes back as 404
+		// from igFetch, so don't claim that here.
+		return user, fmt.Errorf("%w: page carries no profile record (login wall?)", errUnauthorized)
+	}
+	user.Username = jsonStringField(rec, "username")
+	user.FullName = jsonStringField(rec, "full_name")
+	user.Biography = jsonStringField(rec, "biography")
+	user.ProfilePicURL = jsonStringField(rec, "profile_pic_url")
+	for _, m := range igMediaNode.FindAllStringSubmatch(html, -1) {
+		user.Timeline.Edges = append(user.Timeline.Edges,
+			igEdge{Node: igPost{Shortcode: m[2], IsVideo: m[1] == "Video"}})
+	}
+	return user, nil
+}
+
+// profileRecord returns the stretch of the page holding the record for
+// username. The page repeats the same shape for other accounts — post authors,
+// suggested profiles — so name, bio and avatar have to be read from the block
+// that names the account we asked for, where they sit a few hundred bytes
+// after the username.
+func profileRecord(html, username string) string {
+	anchor := `"username":"` + strings.ToLower(username) + `"`
+	for i := 0; ; i += len(anchor) {
+		j := strings.Index(html[i:], anchor)
+		if j < 0 {
+			return ""
+		}
+		i += j
+		if window := html[i:min(i+4096, len(html))]; strings.Contains(window, `"profile_pic_url":"`) {
+			return window
+		}
+	}
+}
+
+// igMediaNode matches a post in the profile page's timeline: its GraphQL
+// typename (XIGPolarisImageMedia / XIGPolarisVideoMedia) followed shortly by
+// the shortcode. Pinned posts come first, same as in the API's edge list.
+var igMediaNode = regexp.MustCompile(`"__typename":"XIGPolaris(Image|Video)Media"[^{}]{0,200}?"code":"([A-Za-z0-9_-]{5,})"`)
+
+// jsonStringField pulls one JSON string value out of a blob of HTML,
+// unescaping it the way a real parse would.
+func jsonStringField(blob, key string) string {
+	i := strings.Index(blob, `"`+key+`":"`)
+	if i < 0 {
+		return ""
+	}
+	rest := blob[i+len(key)+4:]
+	for j := 0; j < len(rest); j++ {
+		switch rest[j] {
+		case '\\':
+			j++
+		case '"':
+			var s string
+			if err := json.Unmarshal([]byte(`"`+rest[:j]+`"`), &s); err != nil {
+				return ""
+			}
+			return s
+		}
+	}
+	return ""
 }
 
 // handleProfile replies with the account's profile photo, name and bio, plus
@@ -673,7 +923,7 @@ func downloadTikTok(dir, link string) (files []string, caption string, err error
 
 // loginWall matches the downloaders' "you need to be logged in" failures.
 // Instagram and TikTok word it differently, but the fix is the same for both.
-var loginWall = regexp.MustCompile(`(?i)requir(?:ing|es|ed) login|login required|rate-?limit`)
+var loginWall = regexp.MustCompile(`(?i)requir(?:ing|es|ed) login|login required|rate-?limit|unauthorized|HTTP 40[13]`)
 
 // withCookieHint turns a raw downloader error into something actionable —
 // the raw text tells you to pass cookies but not which knob this bot exposes.

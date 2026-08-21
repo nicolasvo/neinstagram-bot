@@ -25,6 +25,17 @@ rather not use a third party, configure cookies for a TikTok-logged-in session
 (below) — the bot then prefers yt-dlp and only falls back to tikwm if that
 fails.
 
+An Instagram *profile* link (`instagram.com/<user>`) is answered with the
+account's avatar, name and bio, plus a button that fetches its latest non-reel
+post. That lookup doesn't use the downloaders: the bot asks Instagram's
+`web_profile_info` API itself, sending the headers and self-issued `csrftoken`
+the logged-out web app uses. Instagram soft-blocks anonymous API callers by IP
+(HTTP 401 even for public accounts), so it retries on `i.instagram.com` and
+then falls back to scraping the profile page's inline JSON, which carries the
+same fields and is served more freely. Cookies from `INSTAGRAM_COOKIES_FILE`
+are sent with all three attempts; when every one is refused the bot says so and
+points at the cookie settings.
+
 ## Setup
 
 1. Install the downloaders: `brew install gallery-dl yt-dlp`
@@ -42,8 +53,8 @@ TELEGRAM_BOT_TOKEN=123456:ABC... go run .
 |---|---|
 | `TELEGRAM_BOT_TOKEN` | Required. Token from BotFather. |
 | `ALLOWED_USER_IDS` | Optional comma-separated Telegram user IDs. If set, everyone else is ignored. Get yours from [@userinfobot](https://t.me/userinfobot). |
-| `INSTAGRAM_COOKIES_FILE` | Optional path to a Netscape-format `cookies.txt` exported from a logged-in session. Despite the name it's passed to both downloaders for every site, so one file can carry Instagram and TikTok cookies together. |
-| `COOKIES_FROM_BROWSER` | Optional browser name (`chrome`, `firefox`, `safari`) to read cookies from directly — again for all sites, not just Instagram. |
+| `INSTAGRAM_COOKIES_FILE` | Optional path to a Netscape-format `cookies.txt` exported from a logged-in session. Despite the name it's passed to both downloaders for every site, so one file can carry Instagram and TikTok cookies together. The bot also reads the file itself, so its Instagram cookies authenticate profile lookups. |
+| `COOKIES_FROM_BROWSER` | Optional browser name (`chrome`, `firefox`, `safari`) to read cookies from directly — again for all sites, not just Instagram. Only the downloaders can use it; profile lookups need `INSTAGRAM_COOKIES_FILE`. |
 | `TELEGRAM_API_ROOT` | Optional base URL of a local Bot API server (e.g. `http://telegram-bot-api:8081`). Unset means the cloud API. Under docker compose this is set for you — see below. |
 | `TELEGRAM_API_ID` / `TELEGRAM_API_HASH` | Telegram *application* credentials from [my.telegram.org/apps](https://my.telegram.org/apps), used only by the local Bot API server. Not the bot token. |
 | `COMPOSE_PROFILES` | Read by docker compose, not the bot. Set to `local-api` to start the local Bot API server alongside it. |
@@ -126,6 +137,9 @@ the upstream project publishes no official image.
   wouldn't fit. In a mixed album, oversized items are skipped and the rest go
   through.
 - Stories and highlights need cookies (they're login-gated).
+- Profile lookups can also be refused outright (HTTP 401) when Instagram has
+  soft-blocked the exit IP. Cookies, or `MEDIA_PROXY` pointed at a residential
+  IP, are the fixes.
 - TikTok account links (`tiktok.com/@user`) are rejected on purpose — send a
   single video, otherwise yt-dlp would start pulling the whole account.
 - TikTok downloads depend on tikwm.com being up (unless you configure cookies).
