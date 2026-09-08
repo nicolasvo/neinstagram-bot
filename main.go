@@ -193,12 +193,12 @@ func main() {
 			if !ok || cq.Message == nil {
 				continue
 			}
-			go func(chatID int64, username string) {
-				if err := handleLastPost(bot, chatID, username); err != nil {
+			go func(d dest, username string) {
+				if err := handleLastPost(bot, d, username); err != nil {
 					log.Printf("last post @%s: %v", username, err)
-					reply(bot, chatID, fmt.Sprintf("Couldn't fetch the last post of @%s\n%v", username, err))
+					reply(bot, d, fmt.Sprintf("Couldn't fetch the last post of @%s\n%v", username, err))
 				}
-			}(cq.Message.Chat.ID, username)
+			}(dest{cq.Message.Chat.ID, cq.Message.MessageID}, username)
 			continue
 		}
 
@@ -212,34 +212,35 @@ func main() {
 
 		text := strings.TrimSpace(msg.Text + " " + msg.Caption)
 		urls := findSupportedURLs(text)
+		d := dest{msg.Chat.ID, msg.MessageID}
 		if len(urls) == 0 {
-			reply(bot, msg.Chat.ID, "Send or forward me an Instagram, TikTok or X/Twitter post link and I'll return its photos, videos and caption.")
+			reply(bot, d, "Send or forward me an Instagram, TikTok or X/Twitter post link and I'll return its photos, videos and caption.")
 			continue
 		}
 
-		go func(chatID int64, urls []string) {
+		go func(d dest, urls []string) {
 			for _, url := range urls {
 				if twitterHost.MatchString(url) {
-					reply(bot, chatID, twitterHost.ReplaceAllString(url, "${1}xfixup.com/"))
+					reply(bot, d, twitterHost.ReplaceAllString(url, "${1}xfixup.com/"))
 					continue
 				}
 				if tiktokProfile(url) {
-					reply(bot, chatID, "That's a TikTok profile — send me a link to a single video.")
+					reply(bot, d, "That's a TikTok profile — send me a link to a single video.")
 					continue
 				}
 				if user := instagramProfileUser(url); user != "" {
-					if err := handleProfile(bot, chatID, user); err != nil {
+					if err := handleProfile(bot, d, user); err != nil {
 						log.Printf("profile %s: %v", user, err)
-						reply(bot, chatID, fmt.Sprintf("Couldn't fetch profile @%s\n%v", user, err))
+						reply(bot, d, fmt.Sprintf("Couldn't fetch profile @%s\n%v", user, err))
 					}
 					continue
 				}
-				if err := handleURL(bot, chatID, url); err != nil {
+				if err := handleURL(bot, d, url); err != nil {
 					log.Printf("failed %s: %v", url, err)
-					reply(bot, chatID, fmt.Sprintf("Couldn't fetch %s\n%v", url, err))
+					reply(bot, d, fmt.Sprintf("Couldn't fetch %s\n%v", url, err))
 				}
 			}
-		}(msg.Chat.ID, urls)
+		}(d, urls)
 	}
 }
 
@@ -275,6 +276,23 @@ func parseAllowedUsers(s string) map[int64]bool {
 }
 
 // keepChatAction keeps a chat-action status visible in the chat
+// dest is where a response goes: the chat, plus the message it answers. Every
+// post and error is threaded under the message that carried the link, so a
+// busy group chat still shows which link each reply belongs to.
+type dest struct {
+	chatID  int64
+	replyTo int
+}
+
+// apply stamps the destination onto any outgoing message config.
+func (d dest) apply(c *tgbotapi.BaseChat) {
+	c.ChatID = d.chatID
+	c.ReplyToMessageID = d.replyTo
+	// Downloads are slow enough that the source message may be gone by the
+	// time we answer — send it anyway rather than dropping the result.
+	c.AllowSendingWithoutReply = true
+}
+
 // (Telegram expires chat actions after ~5s) until the returned stop func is
 // called — same pattern as speech-to-text-bot's keep_typing.
 func keepChatAction(bot *tgbotapi.BotAPI, chatID int64, action string) (stop func()) {
@@ -612,8 +630,8 @@ func jsonStringField(blob, key string) string {
 
 // handleProfile replies with the account's profile photo, name and bio, plus
 // an inline button that expands into the account's last posts.
-func handleProfile(bot *tgbotapi.BotAPI, chatID int64, username string) error {
-	stop := keepChatAction(bot, chatID, "upload_document")
+func handleProfile(bot *tgbotapi.BotAPI, d dest, username string) error {
+	stop := keepChatAction(bot, d.chatID, "upload_document")
 	defer stop()
 
 	user, err := fetchProfile(username)
@@ -627,7 +645,8 @@ func handleProfile(bot *tgbotapi.BotAPI, chatID int64, username string) error {
 	))
 
 	sendText := func() error {
-		m := tgbotapi.NewMessage(chatID, caption)
+		m := tgbotapi.NewMessage(d.chatID, caption)
+		d.apply(&m.BaseChat)
 		m.ReplyMarkup = keyboard
 		_, err := bot.Send(m)
 		return err
@@ -645,7 +664,8 @@ func handleProfile(bot *tgbotapi.BotAPI, chatID int64, username string) error {
 	if err := downloadFile(user.ProfilePicURL, pic); err != nil {
 		return sendText() // still deliver the text
 	}
-	p := tgbotapi.NewPhoto(chatID, tgbotapi.FilePath(pic))
+	p := tgbotapi.NewPhoto(d.chatID, tgbotapi.FilePath(pic))
+	d.apply(&p.BaseChat)
 	p.Caption = caption
 	p.ReplyMarkup = keyboard
 	_, err = bot.Send(p)
@@ -654,7 +674,7 @@ func handleProfile(bot *tgbotapi.BotAPI, chatID int64, username string) error {
 
 // handleLastPost sends the account's most recent post — skipping reels —
 // through the regular media pipeline.
-func handleLastPost(bot *tgbotapi.BotAPI, chatID int64, username string) error {
+func handleLastPost(bot *tgbotapi.BotAPI, d dest, username string) error {
 	user, err := fetchProfile(username)
 	if err != nil {
 		return err
@@ -663,15 +683,15 @@ func handleLastPost(bot *tgbotapi.BotAPI, chatID int64, username string) error {
 		if edge.Node.IsVideo {
 			continue
 		}
-		return handleURL(bot, chatID, "https://www.instagram.com/p/"+edge.Node.Shortcode+"/")
+		return handleURL(bot, d, "https://www.instagram.com/p/"+edge.Node.Shortcode+"/")
 	}
 	return fmt.Errorf("@%s has no recent non-reel posts", username)
 }
 
-func handleURL(bot *tgbotapi.BotAPI, chatID int64, url string) error {
+func handleURL(bot *tgbotapi.BotAPI, d dest, url string) error {
 	// "upload_document" shows as "sending a file…" — the most media-neutral
 	// of Telegram's chat actions (there's no generic "sending media").
-	stop := keepChatAction(bot, chatID, "upload_document")
+	stop := keepChatAction(bot, d.chatID, "upload_document")
 	defer stop()
 
 	dir, err := os.MkdirTemp("", "igbot-*")
@@ -688,13 +708,13 @@ func handleURL(bot *tgbotapi.BotAPI, chatID int64, url string) error {
 		return fmt.Errorf("no media found (post may be private or login-walled — see cookies setup in README)")
 	}
 	if missing > 0 {
-		reply(bot, chatID, fmt.Sprintf("⚠️ %d media item(s) couldn't be downloaded", missing))
+		reply(bot, d, fmt.Sprintf("⚠️ %d media item(s) couldn't be downloaded", missing))
 	}
 	// Telegram rejects oversized uploads with "Request Entity Too Large",
 	// which fails the whole album — drop those and send the rest.
 	files, tooBig := splitOversized(files)
 	for _, mb := range tooBig {
-		reply(bot, chatID, fmt.Sprintf("⚠️ Skipped a %.0f MB file — over the %d MB upload limit",
+		reply(bot, d, fmt.Sprintf("⚠️ Skipped a %.0f MB file — over the %d MB upload limit",
 			mb, uploadLimitMB()))
 	}
 	if len(files) == 0 {
@@ -704,11 +724,11 @@ func handleURL(bot *tgbotapi.BotAPI, chatID int64, url string) error {
 			return nil
 		}
 		for _, part := range splitText(caption, 4096) {
-			reply(bot, chatID, part)
+			reply(bot, d, part)
 		}
 		return nil
 	}
-	return sendMedia(bot, chatID, files, caption)
+	return sendMedia(bot, d, files, caption)
 }
 
 // download fetches the post's media into dir, preferring gallery-dl (handles
@@ -1128,7 +1148,7 @@ func readCaption(dir string) string {
 	return ""
 }
 
-func sendMedia(bot *tgbotapi.BotAPI, chatID int64, files []string, caption string) error {
+func sendMedia(bot *tgbotapi.BotAPI, d dest, files []string, caption string) error {
 	// Attach as much of the caption as fits on the gallery itself (Telegram
 	// caps media captions at 1024 chars); any overflow is sent as a
 	// follow-up text message.
@@ -1139,7 +1159,7 @@ func sendMedia(bot *tgbotapi.BotAPI, chatID int64, files []string, caption strin
 	rest := strings.TrimSpace(strings.TrimPrefix(caption, mediaCaption))
 
 	if len(files) == 1 {
-		if err := sendSingle(bot, chatID, files[0], mediaCaption); err != nil {
+		if err := sendSingle(bot, d, files[0], mediaCaption); err != nil {
 			return err
 		}
 	} else {
@@ -1147,7 +1167,7 @@ func sendMedia(bot *tgbotapi.BotAPI, chatID int64, files []string, caption strin
 			end := min(start+10, len(files))
 			chunk := files[start:end]
 			if len(chunk) == 1 { // albums need >=2 items
-				if err := sendSingle(bot, chatID, chunk[0], ""); err != nil {
+				if err := sendSingle(bot, d, chunk[0], ""); err != nil {
 					return err
 				}
 				break
@@ -1167,7 +1187,9 @@ func sendMedia(bot *tgbotapi.BotAPI, chatID int64, files []string, caption strin
 				}
 				media = append(media, item)
 			}
-			if _, err := bot.SendMediaGroup(tgbotapi.NewMediaGroup(chatID, media)); err != nil {
+			g := tgbotapi.NewMediaGroup(d.chatID, media)
+			g.ReplyToMessageID = d.replyTo
+			if _, err := bot.SendMediaGroup(g); err != nil {
 				return err
 			}
 		}
@@ -1175,21 +1197,23 @@ func sendMedia(bot *tgbotapi.BotAPI, chatID int64, files []string, caption strin
 
 	if rest != "" {
 		for _, part := range splitText(rest, 4096) {
-			reply(bot, chatID, part)
+			reply(bot, d, part)
 		}
 	}
 	return nil
 }
 
-func sendSingle(bot *tgbotapi.BotAPI, chatID int64, file, caption string) error {
+func sendSingle(bot *tgbotapi.BotAPI, d dest, file, caption string) error {
 	ext := strings.ToLower(filepath.Ext(file))
 	var msg tgbotapi.Chattable
 	if videoExts[ext] {
-		v := tgbotapi.NewVideo(chatID, tgbotapi.FilePath(file))
+		v := tgbotapi.NewVideo(d.chatID, tgbotapi.FilePath(file))
+		d.apply(&v.BaseChat)
 		v.Caption = caption
 		msg = v
 	} else {
-		p := tgbotapi.NewPhoto(chatID, tgbotapi.FilePath(file))
+		p := tgbotapi.NewPhoto(d.chatID, tgbotapi.FilePath(file))
+		d.apply(&p.BaseChat)
 		p.Caption = caption
 		msg = p
 	}
@@ -1220,8 +1244,10 @@ func splitText(s string, limit int) []string {
 	return append(parts, s)
 }
 
-func reply(bot *tgbotapi.BotAPI, chatID int64, text string) {
-	if _, err := bot.Send(tgbotapi.NewMessage(chatID, text)); err != nil {
+func reply(bot *tgbotapi.BotAPI, d dest, text string) {
+	m := tgbotapi.NewMessage(d.chatID, text)
+	d.apply(&m.BaseChat)
+	if _, err := bot.Send(m); err != nil {
 		log.Printf("send failed: %v", err)
 	}
 }
