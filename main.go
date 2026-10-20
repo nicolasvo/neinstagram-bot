@@ -88,6 +88,13 @@ var supportedURL = regexp.MustCompile(`https?://(?:(?:www\.|mobile\.)?(?:instagr
 // (FixTweet), whose embed lets Telegram render the video/images inline.
 var twitterHost = regexp.MustCompile(`(?i)^(https?://)(?:www\.|mobile\.)?(?:x\.com|twitter\.com)/`)
 
+// tweetPath captures "user/status/id" from a cleaned X/Twitter post link.
+var tweetPath = regexp.MustCompile(`(?i)^https?://[^/]+/([A-Za-z0-9_]{1,15}/status/[0-9]+)`)
+
+// fxClient talks to FxTwitter's API. It's not Instagram traffic, so it skips
+// MEDIA_PROXY.
+var fxClient = &http.Client{Timeout: 10 * time.Second}
+
 // TikTok links, including the vm./vt. short redirects yt-dlp resolves itself.
 var tiktokHost = regexp.MustCompile(`(?i)^https?://(?:[a-z0-9-]+\.)?tiktok\.com/`)
 
@@ -189,8 +196,15 @@ func main() {
 			if len(allowed) > 0 && !allowed[cq.From.ID] {
 				continue
 			}
+			if cq.Message == nil {
+				continue
+			}
+			if path, ok := strings.CutPrefix(cq.Data, "tr:"); ok {
+				translateTweet(bot, cq.Message, path)
+				continue
+			}
 			username, ok := strings.CutPrefix(cq.Data, "posts:")
-			if !ok || cq.Message == nil {
+			if !ok {
 				continue
 			}
 			go func(d dest, username string) {
@@ -221,7 +235,7 @@ func main() {
 		go func(d dest, urls []string) {
 			for _, url := range urls {
 				if twitterHost.MatchString(url) {
-					reply(bot, d, twitterHost.ReplaceAllString(url, "${1}xfixup.com/"))
+					handleTweet(bot, d, url)
 					continue
 				}
 				if tiktokProfile(url) {
@@ -1249,5 +1263,75 @@ func reply(bot *tgbotapi.BotAPI, d dest, text string) {
 	d.apply(&m.BaseChat)
 	if _, err := bot.Send(m); err != nil {
 		log.Printf("send failed: %v", err)
+	}
+}
+
+// handleTweet replies with the xfixup.com rewrite of an X/Twitter link. For
+// posts that aren't in English it adds a "Translate to English" button, which
+// swaps the link for FxTwitter's /en variant (see translateTweet).
+func handleTweet(bot *tgbotapi.BotAPI, d dest, link string) {
+	m := tgbotapi.NewMessage(d.chatID, twitterHost.ReplaceAllString(link, "${1}xfixup.com/"))
+	d.apply(&m.BaseChat)
+	if match := tweetPath.FindStringSubmatch(link); match != nil {
+		lang, err := tweetLang(match[1])
+		if err != nil {
+			log.Printf("tweet lang %s: %v", match[1], err)
+		} else if translatable(lang) {
+			m.ReplyMarkup = tgbotapi.NewInlineKeyboardMarkup(tgbotapi.NewInlineKeyboardRow(
+				tgbotapi.NewInlineKeyboardButtonData("Translate to English", "tr:"+match[1]),
+			))
+		}
+	}
+	if _, err := bot.Send(m); err != nil {
+		log.Printf("send failed: %v", err)
+	}
+}
+
+// tweetLang looks up a post's language code through FxTwitter's API.
+func tweetLang(path string) (string, error) {
+	req, err := http.NewRequest("GET", "https://api.fxtwitter.com/"+path, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("User-Agent", browserUA)
+	resp, err := fxClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	var r struct {
+		Tweet struct {
+			Lang string `json:"lang"`
+		} `json:"tweet"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&r); err != nil {
+		return "", err
+	}
+	return r.Tweet.Lang, nil
+}
+
+// translatable reports whether a post's language warrants a translate
+// button. X tags posts without real text as "und" or "zxx", and uses
+// three-letter q* codes for media-only, hashtag-only and similar posts.
+func translatable(lang string) bool {
+	lang = strings.ToLower(lang)
+	switch {
+	case lang == "", lang == "en", lang == "und", lang == "zxx":
+		return false
+	case len(lang) == 3 && lang[0] == 'q':
+		return false
+	}
+	return true
+}
+
+// translateTweet edits a tweet reply to FxTwitter's English translation and
+// drops the button; Telegram regenerates the embed for the new link.
+func translateTweet(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, path string) {
+	edit := tgbotapi.NewEditMessageText(msg.Chat.ID, msg.MessageID, "https://xfixup.com/"+path+"/en")
+	if _, err := bot.Send(edit); err != nil {
+		log.Printf("translate %s: %v", path, err)
 	}
 }
