@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -94,6 +95,35 @@ var tweetPath = regexp.MustCompile(`(?i)^https?://[^/]+/([A-Za-z0-9_]{1,15}/stat
 // fxClient talks to FxTwitter's API. It's not Instagram traffic, so it skips
 // MEDIA_PROXY.
 var fxClient = &http.Client{Timeout: 10 * time.Second}
+
+// gtClient talks to Google's free, unofficial translate endpoint (no API key).
+// Google 429s the HTTP/2 fingerprint of Go's default transport here while the
+// identical request over HTTP/1.1 passes, so NextProtos is pinned to http/1.1
+// and ForceAttemptHTTP2 cleared — DefaultTransport sets it, and it would
+// re-enable h2 otherwise. Not Instagram traffic, so it skips MEDIA_PROXY.
+var gtClient = func() *http.Client {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.ForceAttemptHTTP2 = false
+	tr.TLSClientConfig = &tls.Config{NextProtos: []string{"http/1.1"}}
+	return &http.Client{Timeout: 15 * time.Second, Transport: tr}
+}()
+
+// gtHosts are Google frontends serving the same translate endpoint. They
+// rate-limit separately, so on a 429 rotating to the next one often succeeds
+// where waiting on a single host would not.
+var gtHosts = []string{
+	"translate.googleapis.com",
+	"translate.google.com",
+	"clients5.google.com",
+}
+
+// gtMaxChunk keeps each request's q short enough that the endpoint doesn't
+// truncate it. Longer input is split on line boundaries.
+const gtMaxChunk = 1500
+
+// gtRetryDelays spreads ~22s of backoff over 5 attempts, enough to outlast a
+// typical sticky-429 window; Google's rate limits on this endpoint are sticky.
+var gtRetryDelays = []time.Duration{time.Second, 3 * time.Second, 6 * time.Second, 12 * time.Second}
 
 // TikTok links, including the vm./vt. short redirects yt-dlp resolves itself.
 var tiktokHost = regexp.MustCompile(`(?i)^https?://(?:[a-z0-9-]+\.)?tiktok\.com/`)
@@ -1273,7 +1303,7 @@ func handleTweet(bot *tgbotapi.BotAPI, d dest, link string) {
 	m := tgbotapi.NewMessage(d.chatID, twitterHost.ReplaceAllString(link, "${1}fixupx.com/"))
 	d.apply(&m.BaseChat)
 	if match := tweetPath.FindStringSubmatch(link); match != nil {
-		lang, err := tweetLang(match[1])
+		lang, _, err := tweetPost(match[1])
 		if err != nil {
 			log.Printf("tweet lang %s: %v", match[1], err)
 		} else if translatable(lang) {
@@ -1287,30 +1317,32 @@ func handleTweet(bot *tgbotapi.BotAPI, d dest, link string) {
 	}
 }
 
-// tweetLang looks up a post's language code through FxTwitter's API.
-func tweetLang(path string) (string, error) {
+// tweetPost looks up a post's language and text through FxTwitter's API.
+// The text feeds the fallback translation (see googleTranslate).
+func tweetPost(path string) (lang, text string, err error) {
 	req, err := http.NewRequest("GET", "https://api.fxtwitter.com/"+path, nil)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	req.Header.Set("User-Agent", browserUA)
 	resp, err := fxClient.Do(req)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("HTTP %d", resp.StatusCode)
+		return "", "", fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 	var r struct {
 		Tweet struct {
 			Lang string `json:"lang"`
+			Text string `json:"text"`
 		} `json:"tweet"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&r); err != nil {
-		return "", err
+		return "", "", err
 	}
-	return r.Tweet.Lang, nil
+	return r.Tweet.Lang, r.Tweet.Text, nil
 }
 
 // translatable reports whether a post's language warrants a translate
@@ -1327,11 +1359,199 @@ func translatable(lang string) bool {
 	return true
 }
 
-// translateTweet edits a tweet reply to FxTwitter's English translation and
-// drops the button; Telegram regenerates the embed for the new link.
+// translateTweet swaps a tweet reply for its English version and drops the
+// button. When FxTwitter has a translation, the link is edited to the /en
+// variant and Telegram regenerates the embed. When it doesn't — their
+// translation silently falls back to the original text for some posts, e.g.
+// very long ones — the post text is translated with Google's free endpoint
+// instead and edited in above the original link, so the embed stays.
 func translateTweet(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, path string) {
-	edit := tgbotapi.NewEditMessageText(msg.Chat.ID, msg.MessageID, "https://fixupx.com/"+path+"/en")
+	text := ""
+	if fxTranslated(path) {
+		text = "https://fixupx.com/" + path + "/en"
+	} else {
+		lang, tweet, err := tweetPost(path)
+		if err == nil {
+			var translated string
+			translated, err = googleTranslate(tweet, lang, "en")
+			if err == nil && translated != "" {
+				// Telegram edits cap at 4096 chars; keep room for the link.
+				if len(translated) > 3600 {
+					translated = splitText(translated, 3600)[0] + "…"
+				}
+				text = "🌐 " + translated + "\n\nhttps://fixupx.com/" + path
+			}
+		}
+		if err != nil {
+			log.Printf("translate %s: %v", path, err)
+			text = "https://fixupx.com/" + path + "/en" // still show the embed
+		}
+	}
+	edit := tgbotapi.NewEditMessageText(msg.Chat.ID, msg.MessageID, text)
 	if _, err := bot.Send(edit); err != nil {
 		log.Printf("translate %s: %v", path, err)
 	}
+}
+
+// fxTranslated reports whether FxTwitter serves an English translation for a
+// post. Their /en page always renders; when their translation service fails
+// the page just shows the original text, so the rendered embed has to be
+// checked for the translation marker rather than assumed.
+func fxTranslated(path string) bool {
+	req, err := http.NewRequest("GET", "https://fixupx.com/"+path+"/en", nil)
+	if err != nil {
+		return false
+	}
+	// The embed page is only served to crawler user agents; browsers get
+	// redirected to x.com.
+	req.Header.Set("User-Agent", "TelegramBot (like TwitterBot)")
+	resp, err := fxClient.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return false
+	}
+	return strings.Contains(string(body), "📑 Translated from")
+}
+
+// googleTranslate translates text through Google's free, unofficial
+// /translate_a/single endpoint — the same wrapper as chronofever's admin
+// panel (gtClient, gtHosts, gtRetryDelays up top handle its quirks).
+func googleTranslate(text, from, to string) (string, error) {
+	if strings.TrimSpace(text) == "" {
+		return text, nil
+	}
+	var out strings.Builder
+	for _, chunk := range gtChunks(text, gtMaxChunk) {
+		translated, err := gtTranslateChunk(chunk, from, to)
+		if err != nil {
+			return "", err
+		}
+		out.WriteString(translated)
+	}
+	return out.String(), nil
+}
+
+// gtError is a non-200 from the translate endpoint. Only 429s and 5xx are
+// worth retrying; anything else fails fast.
+type gtError struct{ code int }
+
+func (e *gtError) Error() string { return fmt.Sprintf("google translate: HTTP %d", e.code) }
+
+func gtTranslateChunk(text, from, to string) (string, error) {
+	var lastErr error
+	for attempt := 0; attempt <= len(gtRetryDelays); attempt++ {
+		if attempt > 0 {
+			time.Sleep(gtRetryDelays[attempt-1])
+		}
+		// Rotate hosts so consecutive attempts don't hit the same
+		// rate-limit bucket.
+		out, err := gtRequest(gtHosts[attempt%len(gtHosts)], text, from, to)
+		if err == nil {
+			return out, nil
+		}
+		var uerr *gtError
+		if !errors.As(err, &uerr) || (uerr.code != http.StatusTooManyRequests && uerr.code < 500) {
+			return "", err
+		}
+		lastErr = err
+	}
+	return "", lastErr
+}
+
+func gtRequest(host, text, from, to string) (string, error) {
+	q := url.Values{}
+	q.Set("client", "gtx")
+	q.Set("sl", from)
+	q.Set("tl", to)
+	q.Set("dt", "t")
+	q.Set("q", text)
+
+	req, err := http.NewRequest("GET", "https://"+host+"/translate_a/single?"+q.Encode(), nil)
+	if err != nil {
+		return "", err
+	}
+	// A browser-like UA avoids the endpoint rejecting default Go clients.
+	req.Header.Set("User-Agent", browserUA)
+
+	resp, err := gtClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		io.Copy(io.Discard, resp.Body)
+		return "", &gtError{code: resp.StatusCode}
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return "", err
+	}
+	// The response is a nested array:
+	//
+	//	[[["translated","source",...], ["seg2","src2",...]], null, "en", ...]
+	//
+	// Concatenate element [0] of each segment array in the first list.
+	var root []json.RawMessage
+	if err := json.Unmarshal(body, &root); err != nil {
+		return "", fmt.Errorf("decode translation: %w", err)
+	}
+	if len(root) == 0 {
+		return "", nil
+	}
+	var segments []json.RawMessage
+	if err := json.Unmarshal(root[0], &segments); err != nil {
+		return "", fmt.Errorf("decode translation: %w", err)
+	}
+	var out strings.Builder
+	for _, seg := range segments {
+		var parts []json.RawMessage
+		if err := json.Unmarshal(seg, &parts); err != nil || len(parts) == 0 {
+			continue
+		}
+		var piece string
+		if err := json.Unmarshal(parts[0], &piece); err != nil {
+			continue
+		}
+		out.WriteString(piece)
+	}
+	return out.String(), nil
+}
+
+// gtChunks breaks text into pieces no larger than max bytes, preferring to cut
+// on line boundaries and only hard-splitting when a single line already
+// exceeds max.
+func gtChunks(text string, max int) []string {
+	if len(text) <= max {
+		return []string{text}
+	}
+	var chunks []string
+	var cur strings.Builder
+	flush := func() {
+		if cur.Len() > 0 {
+			chunks = append(chunks, cur.String())
+			cur.Reset()
+		}
+	}
+	for _, line := range strings.SplitAfter(text, "\n") {
+		if len(line) > max {
+			// A single line longer than max: flush what we have, then hard-split.
+			flush()
+			for len(line) > max {
+				chunks = append(chunks, line[:max])
+				line = line[max:]
+			}
+			cur.WriteString(line)
+			continue
+		}
+		if cur.Len()+len(line) > max {
+			flush()
+		}
+		cur.WriteString(line)
+	}
+	flush()
+	return chunks
 }
