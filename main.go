@@ -84,7 +84,7 @@ func proxyArgs() []string {
 
 var supportedURL = regexp.MustCompile(`https?://(?:(?:www\.|mobile\.)?(?:instagram\.com|x\.com|twitter\.com)|(?:www\.|vm\.|vt\.|m\.)?tiktok\.com)/\S+`)
 
-// Twitter/X links aren't downloaded — they're rewritten to xfixup.com
+// Twitter/X links aren't downloaded — they're rewritten to fixupx.com
 // (FixTweet), whose embed lets Telegram render the video/images inline.
 var twitterHost = regexp.MustCompile(`(?i)^(https?://)(?:www\.|mobile\.)?(?:x\.com|twitter\.com)/`)
 
@@ -1266,11 +1266,11 @@ func reply(bot *tgbotapi.BotAPI, d dest, text string) {
 	}
 }
 
-// handleTweet replies with the xfixup.com rewrite of an X/Twitter link. For
+// handleTweet replies with the fixupx.com rewrite of an X/Twitter link. For
 // posts that aren't in English it adds a "Translate to English" button, which
 // swaps the link for FxTwitter's /en variant (see translateTweet).
 func handleTweet(bot *tgbotapi.BotAPI, d dest, link string) {
-	m := tgbotapi.NewMessage(d.chatID, twitterHost.ReplaceAllString(link, "${1}xfixup.com/"))
+	m := tgbotapi.NewMessage(d.chatID, twitterHost.ReplaceAllString(link, "${1}fixupx.com/"))
 	d.apply(&m.BaseChat)
 	if match := tweetPath.FindStringSubmatch(link); match != nil {
 		lang, err := tweetLang(match[1])
@@ -1330,7 +1330,7 @@ func translatable(lang string) bool {
 // translateTweet edits a tweet reply to FxTwitter's English translation and
 // drops the button; Telegram regenerates the embed for the new link.
 func translateTweet(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, path string) {
-	edit := tgbotapi.NewEditMessageText(msg.Chat.ID, msg.MessageID, "https://xfixup.com/"+path+"/en")
+	edit := tgbotapi.NewEditMessageText(msg.Chat.ID, msg.MessageID, "https://fixupx.com/"+path+"/en")
 	if _, err := bot.Send(edit); err != nil {
 		log.Printf("translate %s: %v", path, err)
 	}
